@@ -101,21 +101,22 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("Diag · ${state.vehicle.label}", fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        BrandMark(state.vehicle, 18.dp)
+                        Spacer(Modifier.width(12.dp))
                         Text(
-                            text = when (val c = state.connection) {
-                                is ConnState.Connected -> "Connecté · ${c.label}"
-                                is ConnState.Connecting -> "Connexion à ${c.label}…"
-                                is ConnState.Failed -> "Non connecté"
-                                ConnState.Disconnected -> "Non connecté"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            state.vehicle.label.substringAfter(' ', state.vehicle.label),
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
                         )
                     }
                 },
                 actions = {
+                    when (val c = state.connection) {
+                        is ConnState.Connected -> StatusPill(if (c.label.startsWith("Simul")) "Simulation" else "Connecté", StatusOk)
+                        is ConnState.Connecting -> StatusPill("Connexion…", StatusWarn)
+                        else -> StatusPill("Hors ligne", MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     if (connected != null) {
                         IconButton(onClick = { vm.disconnect() }) {
                             Icon(Icons.Default.Close, contentDescription = "Déconnecter")
@@ -220,9 +221,17 @@ fun ShareFileEffect(file: java.io.File?, onDone: () -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VehiclePicker(selected: Vehicle, enabled: Boolean, onSelect: (Vehicle) -> Unit) {
-    Column {
-        Text("Véhicule", style = MaterialTheme.typography.titleSmall)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
+    Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        BrandMark(selected, 40.dp)
+        Spacer(Modifier.height(12.dp))
+        Text(selected.label, style = MaterialTheme.typography.titleLarge)
+        Text(selected.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(12.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
             Vehicle.entries.forEach { v ->
                 FilterChip(
                     selected = v == selected,
@@ -232,7 +241,7 @@ private fun VehiclePicker(selected: Vehicle, enabled: Boolean, onSelect: (Vehicl
                 )
             }
         }
-        Text(selected.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     }
 }
 
@@ -244,33 +253,37 @@ private fun ConnectScreen(state: UiState, vm: MainViewModel, onScanRequested: ()
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item { VehiclePicker(state.vehicle, enabled = !connecting, onSelect = vm::selectVehicle) }
-        if (state.history.isNotEmpty() || state.trips.isNotEmpty()) {
-            item {
-                OutlinedButton(onClick = onOpenHistory) {
-                    Text("Historique (${state.history.size}) · Trajets (${state.trips.size})")
-                }
-            }
-        }
         state.lastDevice?.let { last ->
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text("Dernier adaptateur : ${last.name}", fontWeight = FontWeight.SemiBold)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Connexion auto au démarrage", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            Switch(checked = state.autoConnect, onCheckedChange = vm::setAutoConnect)
-                        }
-                        Button(onClick = { vm.connect(last) }, enabled = !connecting) { Text("Se connecter") }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = { vm.connect(last) },
+                        enabled = !connecting,
+                        modifier = Modifier.fillMaxWidth().height(56.dp),
+                    ) { Text("Se connecter à ${last.name}", style = MaterialTheme.typography.titleMedium) }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Connexion automatique au démarrage",
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Switch(checked = state.autoConnect, onCheckedChange = vm::setAutoConnect)
                     }
                 }
             }
         }
         item {
-            Text(
-                "Branche l'adaptateur sur la prise OBD (sous le volant, côté gauche), mets le contact, " +
-                    "puis choisis l'adaptateur ci-dessous.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            Column {
+                SectionTitle(if (state.lastDevice != null) "Autre adaptateur" else "Connexion")
+                Text(
+                    "1. Branche l'adaptateur sur la prise OBD (sous le volant, à gauche)\n" +
+                        "2. Mets le contact\n" +
+                        "3. Recherche l'adaptateur et touche-le dans la liste",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         (state.connection as? ConnState.Failed)?.let { f ->
             item {
@@ -317,6 +330,13 @@ private fun ConnectScreen(state: UiState, vm: MainViewModel, onScanRequested: ()
                 )
             }
         }
+        if (state.history.isNotEmpty() || state.trips.isNotEmpty()) {
+            item(key = "history") {
+                OutlinedButton(onClick = onOpenHistory, modifier = Modifier.fillMaxWidth()) {
+                    Text("Historique (${state.history.size}) · Trajets (${state.trips.size})")
+                }
+            }
+        }
         items(state.devices, key = { it.address }) { d ->
             Card(
                 Modifier.fillMaxWidth().clickable(enabled = !connecting) { vm.connect(d) },
@@ -347,36 +367,70 @@ private fun KeepScreenOn() {
     }
 }
 
+/** Regroupement des valeurs du tableau de bord par thème. */
+private val dashSections = listOf(
+    "Températures" to listOf("Temp. liquide", "Temp. huile", "Temp. admission", "Temp. extérieure"),
+    "Moteur" to listOf(
+        "Moteur thermique", "Pression turbo", "Pression admission", "Charge moteur", "Papillon",
+        "Avance allumage", "Débit d'air", "Correction court terme", "Correction long terme",
+    ),
+    "Carburant et électrique" to listOf("Conso. instantanée", "Conso. à l'arrêt", "Carburant", "Batterie", "Tension calculateur"),
+)
+
 @Composable
 private fun DashboardScreen(state: UiState, c: ConnState.Connected, onToggleRecording: () -> Unit) {
     KeepScreenOn()
+    val byLabel = state.gauges.associateBy { it.label }
+    // Trois grands cadrans : régime, vitesse, puis turbo (Kia) ou température moteur.
+    val third = if (state.vehicle.hasTurbo) "Pression turbo" else "Temp. liquide"
+    val inArcs = setOf("Régime", "Vitesse", third)
+    var showInfo by remember { mutableStateOf(false) }
+
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = 160.dp),
+        columns = GridCells.Adaptive(minSize = 150.dp),
         contentPadding = PaddingValues(12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    InfoLine("VIN", c.vin ?: "non lu")
-                    InfoLine("Protocole", c.protocol.ifEmpty { "?" })
-                    InfoLine("Adaptateur", c.adapterVersion)
-                    InfoLine("Batterie (prise OBD)", state.batteryVoltage ?: "…")
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+                Row(Modifier.padding(horizontal = 8.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val rpm = byLabel["Régime"]
+                    ArcGauge("Régime", rpm?.value ?: "–", "tr/min", rpm?.raw, 0.0, 7000.0, 6000.0, Modifier.weight(1f))
+                    val spd = byLabel["Vitesse"]
+                    ArcGauge("Vitesse", spd?.value ?: "–", "km/h", spd?.raw, 0.0, 200.0, null, Modifier.weight(1f))
+                    val t = byLabel[third]
+                    if (state.vehicle.hasTurbo) {
+                        ArcGauge("Turbo", t?.value ?: "–", "bar", t?.raw, -1.0, 1.6, 1.4, Modifier.weight(1f))
+                    } else {
+                        ArcGauge("Moteur", t?.value ?: "–", "°C", t?.raw, 40.0, 130.0, 110.0, Modifier.weight(1f))
+                    }
                 }
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (state.recording) {
                     Button(
                         onClick = onToggleRecording,
-                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    ) { Text("■ Arrêter et partager") }
-                    Spacer(Modifier.width(12.dp))
-                    Text("${state.recordedRows} mesures", style = MaterialTheme.typography.bodySmall)
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = StatusAlert),
+                    ) { Text("■ Arrêter · ${state.recordedRows}") }
                 } else {
-                    OutlinedButton(onClick = onToggleRecording) { Text("● Enregistrer le trajet (CSV)") }
+                    OutlinedButton(onClick = onToggleRecording) { Text("● Enregistrer") }
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { showInfo = !showInfo }) { Text(if (showInfo) "Masquer infos" else "Infos véhicule") }
+            }
+        }
+        if (showInfo) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        InfoLine("VIN", c.vin ?: "non lu")
+                        InfoLine("Protocole", c.protocol.ifEmpty { "?" })
+                        InfoLine("Adaptateur", "${c.label} · ${c.adapterVersion}")
+                        InfoLine("Capteurs disponibles", c.supportedCount.toString())
+                    }
                 }
             }
         }
@@ -392,16 +446,30 @@ private fun DashboardScreen(state: UiState, c: ConnState.Connected, onToggleReco
         if (state.vehicle.isHybrid) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(
-                    "Hybride : quand le moteur thermique est arrêté, régime et débit d'air tombent à 0 " +
-                        "et certains capteurs ne répondent plus. C'est normal.",
+                    "Hybride : moteur thermique arrêté = régime et débit d'air à 0. C'est normal.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
-        items(state.gauges, key = { it.label }) { g -> GaugeCard(g) }
+        val shown = mutableSetOf<String>()
+        shown += inArcs
+        dashSections.forEach { (title, labels) ->
+            val gauges = labels.mapNotNull { byLabel[it] }.filter { it.label !in inArcs }
+            if (gauges.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle(title) }
+                items(gauges, key = { it.label }) { g -> GaugeCard(g) }
+                shown += gauges.map { it.label }
+            }
+        }
+        val others = state.gauges.filter { it.label !in shown }
+        if (others.isNotEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Autres") }
+            items(others, key = { it.label }) { g -> GaugeCard(g) }
+        }
     }
 }
+
 
 @Composable
 private fun InfoLine(label: String, value: String) {
@@ -413,20 +481,24 @@ private fun InfoLine(label: String, value: String) {
 
 @Composable
 private fun GaugeCard(g: Gauge) {
-    val colors = if (g.warning) CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-    else CardDefaults.cardColors()
+    val level = if (g.warning) Level.ALERT else levelFor(g.label, g.raw)
+    val colors = if (level == Level.ALERT) CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+    else CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
     Card(Modifier.fillMaxWidth(), colors = colors) {
         Column(Modifier.padding(14.dp)) {
-            Text(g.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(g.label, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                level.color()?.let { StatusDot(it, 8.dp) }
+            }
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.Bottom) {
-                Text(g.value, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                Text(g.value, fontSize = 26.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.width(4.dp))
                 Text(g.unit, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 5.dp))
             }
             if (g.history.size >= 2) {
                 Spacer(Modifier.height(6.dp))
-                Sparkline(g.history, Modifier.fillMaxWidth().height(34.dp))
+                Sparkline(g.history, Modifier.fillMaxWidth().height(28.dp), level.color())
             }
         }
     }
@@ -434,8 +506,8 @@ private fun GaugeCard(g: Gauge) {
 
 /** Petite courbe des dernières valeurs (environ une à deux minutes). */
 @Composable
-private fun Sparkline(values: List<Float>, modifier: Modifier) {
-    val color = MaterialTheme.colorScheme.primary
+private fun Sparkline(values: List<Float>, modifier: Modifier, levelColor: androidx.compose.ui.graphics.Color? = null) {
+    val color = levelColor ?: MaterialTheme.colorScheme.primary
     Canvas(modifier) {
         val min = values.min()
         val max = values.max()
@@ -491,16 +563,41 @@ private fun DtcScreen(state: UiState, vm: MainViewModel) {
 
         if (report != null) {
             item {
-                val milText = when (report.milOn) {
-                    true -> "Voyant moteur ALLUMÉ"
-                    false -> "Voyant moteur éteint"
-                    null -> "État du voyant inconnu"
+                val bad = report.milOn == true || report.codes.isNotEmpty()
+                val color = when {
+                    report.milOn == true -> StatusAlert
+                    report.codes.isNotEmpty() -> StatusWarn
+                    else -> StatusOk
                 }
-                Text(
-                    "$milText · lu à ${report.readAt}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (report.milOn == true) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                )
+                Card(
+                    Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.14f)),
+                ) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            if (bad) Icons.Default.Warning else Icons.Default.CheckCircle, null,
+                            tint = color, modifier = Modifier.size(40.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Column {
+                            Text(
+                                when {
+                                    report.milOn == true -> "Voyant moteur allumé"
+                                    report.codes.isNotEmpty() -> "${report.codes.size} code(s), voyant éteint"
+                                    else -> "Aucun défaut moteur"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            val pendingMon = report.monitors?.count { !it.complete } ?: 0
+                            Text(
+                                "Relevé à ${report.readAt}" +
+                                    (if (report.monitors != null) " · " + (if (pendingMon == 0) "prêt pour le CT" else "$pendingMon test(s) antipollution en cours") else ""),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
             if (report.codes.isEmpty()) {
                 item {

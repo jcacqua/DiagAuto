@@ -81,6 +81,7 @@ data class Gauge(
     val unit: String,
     val history: List<Float> = emptyList(),
     val warning: Boolean = false,
+    val raw: Double? = null,
 )
 
 data class DtcReport(
@@ -473,7 +474,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val raw = linkedMapOf<String, Double>()
         fun put(label: String, value: Double, decimals: Int, unit: String, warning: Boolean = false) {
             raw["$label ($unit)"] = value
-            out += Gauge(label, fmt(value, decimals), unit, remember(label, value), warning)
+            out += Gauge(label, fmt(value, decimals), unit, remember(label, value), warning, value)
         }
         fun add(pid: Int, warnAbove: Double? = null) {
             val def = Pids.byPid[pid] ?: return

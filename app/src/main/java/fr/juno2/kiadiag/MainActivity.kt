@@ -11,6 +11,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import fr.juno2.kiadiag.ui.App
 import fr.juno2.kiadiag.ui.DiagTheme
@@ -66,7 +68,8 @@ class MainActivity : ComponentActivity() {
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         setContent {
-            DiagTheme {
+            val st by vm.state.collectAsState()
+            DiagTheme(st.vehicle) {
                 App(vm = vm, onScanRequested = ::onScanRequested)
             }
         }
