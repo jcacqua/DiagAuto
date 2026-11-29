@@ -243,6 +243,19 @@ object ObdParser {
 
     fun hex(data: IntArray): String = data.joinToString(" ") { "%02X".format(it) }
 
+    /**
+     * Avec les en-têtes affichés (ATH1, ATS0), renvoie l'identifiant CAN du premier
+     * calculateur qui a répondu, ex. « 7E9027E00 » -> 0x7E9.
+     */
+    fun firstResponseHeader(response: String): Int? {
+        for (raw in response.split('\n', '\r')) {
+            val line = raw.trim().replace(" ", "").uppercase()
+            if (line.length < 7 || !line.all { it in '0'..'9' || it in 'A'..'F' }) continue
+            return line.substring(0, 3).toInt(16)
+        }
+        return null
+    }
+
     /** Libellé français d'un code de réponse négative UDS. */
     fun nrcLabel(nrc: Int): String = when (nrc) {
         0x10 -> "refus général"

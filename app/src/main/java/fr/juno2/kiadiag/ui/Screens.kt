@@ -760,10 +760,17 @@ private fun EcuScreen(state: UiState, vm: MainViewModel) {
     ) {
         item {
             Column {
-                Button(onClick = vm::scanEcus, enabled = !state.ecuScanning) {
-                    Icon(Icons.Default.Search, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (state.ecuResults.isEmpty()) "Scanner tous les calculateurs" else "Relancer le scan")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = vm::scanEcus, enabled = !state.ecuScanning) {
+                        Icon(Icons.Default.Search, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Scan rapide")
+                    }
+                    if (state.ecuScanning) {
+                        OutlinedButton(onClick = vm::stopEcuScan) { Text("Arrêter") }
+                    } else {
+                        OutlinedButton(onClick = vm::fullScan) { Text("Scan complet") }
+                    }
                 }
                 if (state.ecuScanning) {
                     LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
@@ -774,9 +781,13 @@ private fun EcuScreen(state: UiState, vm: MainViewModel) {
         if (state.ecuResults.isEmpty() && !state.ecuScanning) {
             item {
                 Text(
-                    "Contact mis, moteur arrêté de préférence. Le scan interroge un par un les calculateurs " +
-                        "connus pour ${state.vehicle.label} (boîte, ABS, airbags, direction, combiné…) : " +
-                        "compter 20 à 40 secondes.",
+                    "Voiture à l'arrêt, moteur coupé, contact mis.\n\n" +
+                        "Scan rapide (20–40 s) : les calculateurs connus pour ${state.vehicle.label} " +
+                        "(boîte, ABS, airbags, direction, combiné…).\n\n" +
+                        "Scan complet (3–4 min) : toutes les adresses possibles, pour trouver aussi les " +
+                        "calculateurs non répertoriés (pression des pneus, par exemple). Ensuite, « Infos / données » " +
+                        "sur un calculateur pour l'identifier et explorer ses valeurs.\n\n" +
+                        "Lecture seule : rien n'est modifié dans la voiture. Bloqué si la voiture roule.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }

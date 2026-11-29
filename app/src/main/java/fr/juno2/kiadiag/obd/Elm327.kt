@@ -214,6 +214,29 @@ class Elm327(
         }
     }
 
+    // ---- Scan complet des adresses -------------------------------------------
+
+    /** Prépare le balayage : en-têtes visibles, pas de filtre, délai de réponse court (~130 ms). */
+    fun beginProbe() = synchronized(lock) {
+        execute("ATH1")
+        execute("ATCRA")
+        execute("ATST20")
+    }
+
+    fun endProbe() = synchronized(lock) {
+        runCatching { execute("ATH0") }
+        resetToBroadcast()
+    }
+
+    /**
+     * Envoie « Tester Present » (UDS 3E 00) à [requestId].
+     * Renvoie l'identifiant de réponse du calculateur s'il existe, sinon null.
+     */
+    fun probe(requestId: Int): Int? = synchronized(lock) {
+        execute("ATSH%03X".format(requestId))
+        ObdParser.firstResponseHeader(execute("3E00", 1500))
+    }
+
     /** Efface les codes d'un calculateur. Renvoie un message d'erreur, ou null si c'est réussi. */
     fun clearEcu(ecu: EcuDef, protocol: EcuProtocol): String? = synchronized(lock) {
         try {

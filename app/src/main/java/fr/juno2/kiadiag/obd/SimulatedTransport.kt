@@ -36,6 +36,7 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
             0x7C6 to SimEcu(true, mutableListOf(intArrayOf(0xC1, 0x21, 0x87, 0x08))),      // U0121-87
             0x770 to SimEcu(false, mutableListOf(intArrayOf(0x96, 0x02, 0x00, 0x08))),     // B1602 (KWP)
             0x7A0 to SimEcu(true, mutableListOf()),
+            0x7A6 to SimEcu(true, mutableListOf()), // absent de la liste connue : trouvé par le scan complet
         )
         Vehicle.TOYOTA_YARIS_CROSS -> mapOf(
             0x7E0 to SimEcu(true, mutableListOf()),
@@ -52,6 +53,7 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
         )
     }
     private var header = 0x7DF
+    private var headersOn = false
     private var monitorsReset = false
     /** Valeurs « figées » au moment du défaut P0301 (moteur chaud, en charge). */
     private val freeze = mapOf(
@@ -169,6 +171,8 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
         if (cmd.startsWith("AT")) {
             return when {
                 cmd.startsWith("ATSH") -> { header = cmd.substring(4).toIntOrNull(16) ?: 0x7DF; "OK" }
+                cmd == "ATH1" -> { headersOn = true; "OK" }
+                cmd == "ATH0" -> { headersOn = false; "OK" }
                 cmd == "ATZ" || cmd == "ATI" -> "ELM327 v1.5"
                 cmd == "ATRV" -> "%.1fV".format(java.util.Locale.US, 14.0 + 0.2 * sin(t()))
                 cmd == "ATDP" -> "ISO 15765-4 (CAN 11/500)"
@@ -179,6 +183,7 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
         if (header != 0x7DF) {
             val ecu = ecus[header] ?: return "NO DATA"
             return when {
+                cmd == "3E00" -> if (headersOn) "%03X027E00".format(header + 8) else "7E00"
                 cmd == "1902FF" ->
                     if (!ecu.uds) "7F1911"
                     else {

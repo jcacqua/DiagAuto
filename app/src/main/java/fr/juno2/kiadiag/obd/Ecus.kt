@@ -1,8 +1,8 @@
 package fr.juno2.kiadiag.obd
 
 /** Un calculateur joignable en CAN 11 bits : requêtes vers [requestId], réponses depuis requestId + 8. */
-data class EcuDef(val requestId: Int, val name: String) {
-    val responseId get() = requestId + 8
+data class EcuDef(val requestId: Int, val name: String, val responseOverride: Int? = null) {
+    val responseId get() = responseOverride ?: (requestId + 8)
     val address get() = "%03X".format(requestId)
 }
 
@@ -81,6 +81,13 @@ object Ecus {
         EcuDef(0x791, "Caméra avant (Safety Sense)"),
         EcuDef(0x7D0, "Multimédia"),
     )
+
+    /** Nom connu d'une adresse pour ce véhicule, sinon « Calculateur XXX ». */
+    fun nameFor(v: Vehicle, requestId: Int): String =
+        forVehicle(v).firstOrNull { it.requestId == requestId }?.name ?: "Calculateur %03X".format(requestId)
+
+    /** Adresses balayées par le scan complet (CAN 11 bits, hors diffusion 7DF). */
+    val fullRange: List<Int> = (0x700..0x7F7).filter { it != 0x7DF }
 
     fun forVehicle(v: Vehicle): List<EcuDef> {
         val specific = when (v) {

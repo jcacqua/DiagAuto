@@ -596,10 +596,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Sécurité : null si la voiture est à l'arrêt, sinon un message de refus.
+     * (Désactivé en simulation, où la vitesse simulée n'est jamais nulle.)
+     */
+    private fun movingRefusal(e: Elm327): String? {
+        if (isSimulation) return null
+        val speed = runCatching { e.queryPid(Pids.SPEED)?.getOrNull(0) }.getOrNull() ?: return null
+        return if (speed > 2) "Bloqué par sécurité : la voiture roule ($speed km/h). Arrête-toi, moteur coupé, contact mis." else null
+    }
+
     fun clearCodes() {
         val e = elm ?: return
         _state.update { it.copy(dtcBusy = true, dtcMessage = null) }
         viewModelScope.launch(Dispatchers.IO) {
+            movingRefusal(e)?.let { msg ->
+                _state.update { it.copy(dtcBusy = false, dtcMessage = msg) }
+                return@launch
+            }
             val ok = withPollingPaused { runCatching { e.clearDtcs() }.getOrDefault(false) }
             _state.update {
                 it.copy(
@@ -645,11 +659,77 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Scan complet : « Tester Present » sur toutes les adresses 700–7F7, puis lecture
+     * détaillée des calculateurs qui ont répondu (y compris ceux absents de la liste connue).
+     */
+    fun fullScan() {
+        val e = elm ?: return
+        if (ecuJob?.isActive == true) return
+        val vehicle = _state.value.vehicle
+        val known = Ecus.forVehicle(vehicle).map { it.requestId }.toSet()
+        _state.update { it.copy(ecuScanning = true, ecuResults = emptyList(), ecuMessage = null) }
+        ecuJob = viewModelScope.launch(Dispatchers.IO) {
+            movingRefusal(e)?.let { msg ->
+                _state.update { it.copy(ecuScanning = false, ecuMessage = msg) }
+                return@launch
+            }
+            val scope = this
+            val results = mutableListOf<EcuResult>()
+            withPollingPaused {
+                val found = mutableListOf<EcuDef>()
+                val range = Ecus.fullRange
+                try {
+                    e.beginProbe()
+                    for ((i, addr) in range.withIndex()) {
+                        if (!scope.isActive) break
+                        _state.update {
+                            it.copy(ecuProgress = "Adresse %03X (%d/%d) · %d trouvé(s)".format(addr, i + 1, range.size, found.size))
+                        }
+                        val resp = runCatching { e.probe(addr) }.getOrNull() ?: continue
+                        found += EcuDef(addr, Ecus.nameFor(vehicle, addr), resp)
+                        log("Scan complet : calculateur en %03X (répond en %03X)".format(addr, resp))
+                    }
+                } finally {
+                    runCatching { e.endProbe() }
+                }
+                try {
+                    for ((i, ecu) in found.withIndex()) {
+                        if (!scope.isActive) break
+                        _state.update { it.copy(ecuProgress = "Lecture ${ecu.name} (${i + 1}/${found.size})…") }
+                        results += runCatching { e.scanEcu(ecu) }.getOrElse { EcuResult(ecu, true, note = it.message) }
+                        _state.update { it.copy(ecuResults = results.toList()) }
+                    }
+                } finally {
+                    runCatching { e.resetToBroadcast() }
+                }
+            }
+            saveEcuScan(results)
+            val unknown = results.count { it.ecu.requestId !in known }
+            val codes = results.sumOf { it.dtcs.size }
+            _state.update {
+                it.copy(
+                    ecuScanning = false, ecuProgress = null,
+                    ecuMessage = "Scan complet : ${results.size} calculateur(s), dont $unknown non répertorié(s) · $codes code(s) défaut.",
+                )
+            }
+        }
+    }
+
+    fun stopEcuScan() {
+        ecuJob?.cancel()
+        _state.update { it.copy(ecuScanning = false, ecuProgress = null, ecuMessage = "Scan arrêté.") }
+    }
+
     fun clearEcu(result: EcuResult) {
         val e = elm ?: return
         val protocol = result.protocol ?: return
         _state.update { it.copy(ecuScanning = true, ecuProgress = "Effacement ${result.ecu.name}…") }
         viewModelScope.launch(Dispatchers.IO) {
+            movingRefusal(e)?.let { msg ->
+                _state.update { it.copy(ecuScanning = false, ecuProgress = null, ecuMessage = msg) }
+                return@launch
+            }
             val (error, fresh) = withPollingPaused {
                 val err = runCatching { e.clearEcu(result.ecu, protocol) }.getOrElse { it.message }
                 delay(800)
@@ -823,6 +903,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         exploreJob?.cancel()
         exploreJob = viewModelScope.launch(Dispatchers.IO) {
+            movingRefusal(e)?.let { msg ->
+                _state.update { s -> s.copy(explorer = s.explorer?.copy(progress = msg)) }
+                return@launch
+            }
             _state.update { s -> s.copy(explorer = s.explorer?.copy(running = true)) }
             val found = mutableListOf<String>()
             val job = this
