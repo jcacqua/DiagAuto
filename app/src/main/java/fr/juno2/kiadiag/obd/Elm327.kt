@@ -189,6 +189,31 @@ class Elm327(
         EcuResult(ecu, true, null, emptyList(), "Répond, mais refuse la lecture des codes ($why)")
     }
 
+    /** Exécute [block] en adressant directement [ecu], puis revient à la diffusion OBD. */
+    fun <T> withEcu(ecu: EcuDef, block: () -> T): T = synchronized(lock) {
+        try {
+            selectEcu(ecu)
+            block()
+        } finally {
+            resetToBroadcast()
+        }
+    }
+
+    /** Lit un identifiant de données UDS (service 22). À appeler dans withEcu. */
+    fun readDid(did: Int): IntArray? = ObdParser.parseDid(requestWithPending("22%04X".format(did)), did)
+
+    /** Lit un identifiant local KWP2000 (service 21, utilisé par les Kia / Hyundai plus anciennes). */
+    fun readLocalId(id: Int): IntArray? = ObdParser.parseLocalId(requestWithPending("21%02X".format(id)), id)
+
+    /** Identification standard d'un calculateur (UDS ISO 14229, identifiants F1xx). */
+    fun identifyEcu(ecu: EcuDef): List<Pair<String, String>> = withEcu(ecu) {
+        IDENT_DIDS.mapNotNull { (did, label) ->
+            val d = runCatching { readDid(did) }.getOrNull() ?: return@mapNotNull null
+            val text = ObdParser.ascii(d)
+            label to (if (text.length >= 2) text else ObdParser.hex(d))
+        }
+    }
+
     /** Efface les codes d'un calculateur. Renvoie un message d'erreur, ou null si c'est réussi. */
     fun clearEcu(ecu: EcuDef, protocol: EcuProtocol): String? = synchronized(lock) {
         try {
@@ -200,5 +225,16 @@ class Elm327(
         } finally {
             resetToBroadcast()
         }
+    }
+
+    companion object {
+        val IDENT_DIDS = listOf(
+            0xF187 to "Référence pièce",
+            0xF18A to "Fournisseur",
+            0xF189 to "Version logiciel",
+            0xF191 to "Référence matériel",
+            0xF18C to "N° de série",
+            0xF190 to "VIN",
+        )
     }
 }

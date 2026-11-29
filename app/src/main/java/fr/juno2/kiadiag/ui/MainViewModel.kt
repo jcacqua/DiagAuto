@@ -16,6 +16,11 @@ import androidx.lifecycle.viewModelScope
 import fr.juno2.kiadiag.bt.BleTransport
 import fr.juno2.kiadiag.bt.ClassicBtTransport
 import fr.juno2.kiadiag.data.Alerts
+import fr.juno2.kiadiag.data.HistCode
+import fr.juno2.kiadiag.data.HistEntry
+import fr.juno2.kiadiag.data.History
+import fr.juno2.kiadiag.data.PdfReport
+import fr.juno2.kiadiag.obd.EcuDef
 import fr.juno2.kiadiag.data.TripRecorder
 import fr.juno2.kiadiag.obd.Dtc
 import fr.juno2.kiadiag.obd.DtcKind
@@ -85,6 +90,15 @@ data class DtcReport(
     val freeze: Elm327.FreezeFrame? = null,
 )
 
+/** Explorateur de données d'un calculateur (pour trouver les valeurs constructeur). */
+data class ExplorerState(
+    val ecu: EcuDef,
+    val ident: List<Pair<String, String>> = emptyList(),
+    val running: Boolean = false,
+    val progress: String? = null,
+    val results: List<String> = emptyList(),
+)
+
 data class UiState(
     val vehicle: Vehicle = Vehicle.KIA_XCEED,
     val connection: ConnState = ConnState.Disconnected,
@@ -108,6 +122,10 @@ data class UiState(
     val ecuProgress: String? = null,
     val ecuResults: List<EcuResult> = emptyList(),
     val ecuMessage: String? = null,
+    val explorer: ExplorerState? = null,
+    val history: List<HistEntry> = emptyList(),
+    val firstSeen: Map<String, Long> = emptyMap(),
+    val trips: List<File> = emptyList(),
 )
 
 @SuppressLint("MissingPermission")
@@ -126,6 +144,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val btAdapter = app.getSystemService(BluetoothManager::class.java)?.adapter
     private val alerts = Alerts(app)
     private val recorder = TripRecorder(app)
+    private val historyStore = History(app)
+    private var isSimulation = false
 
     private var transport: ObdTransport? = null
     private var elm: Elm327? = null
@@ -143,6 +163,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.FRANCE)
 
     init {
+        refreshHistory()
         tryAutoConnect()
     }
 
@@ -291,6 +312,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 transport = t
                 elm = e
                 currentDevice = device
+                isSimulation = device == null
                 history.clear()
                 lastMilCount = runCatching { e.readMilStatus()?.second }.getOrNull()
                 if (device != null) {
@@ -514,6 +536,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val f = recorder.stop() ?: return
         log("Enregistrement terminé : ${f.name} (${recorder.rows} lignes)")
         _state.update { it.copy(recording = false, sharedFile = f) }
+        refreshHistory()
     }
 
     fun consumeSharedFile() = _state.update { it.copy(sharedFile = null) }
@@ -537,6 +560,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 _state.update { it.copy(dtcBusy = false, dtcReport = report) }
+                saveEngineReport(report)
             } catch (ex: Exception) {
                 _state.update { it.copy(dtcBusy = false, dtcMessage = "Lecture impossible : ${ex.message}") }
             }
@@ -580,6 +604,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { e.resetToBroadcast() }
                 }
             }
+            saveEcuScan(results)
             val present = results.count { it.present }
             val codes = results.sumOf { it.dtcs.size }
             _state.update {
@@ -615,6 +640,211 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissDtcMessage() = _state.update { it.copy(dtcMessage = null) }
+
+    // ---- Historique, trajets, rapport PDF -----------------------------------
+
+    fun refreshHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val list = historyStore.list()
+            val first = historyStore.firstSeen()
+            val trips = recorder.list()
+            _state.update { it.copy(history = list, firstSeen = first, trips = trips) }
+        }
+    }
+
+    private fun vehicleLabel() = _state.value.vehicle.label + if (isSimulation) " (simulation)" else ""
+    private fun currentVin() = (_state.value.connection as? ConnState.Connected)?.vin
+
+    private fun saveEngineReport(r: DtcReport) {
+        val notes = mutableListOf<String>()
+        r.monitors?.filter { !it.complete }?.takeIf { it.isNotEmpty() }?.let { m ->
+            notes += "Tests antipollution non terminés : " + m.joinToString { it.name }
+        }
+        r.freeze?.dtc?.let { notes += "Freeze frame enregistré pour $it" }
+        historyStore.save(
+            HistEntry(
+                System.currentTimeMillis(), vehicleLabel(), currentVin(), "Codes moteur", r.milOn,
+                r.codes.map { HistCode("Moteur (OBD)", it.code, it.kind.label, it.description) }, notes,
+            )
+        )
+        refreshHistory()
+    }
+
+    private fun saveEcuScan(results: List<EcuResult>) {
+        val present = results.filter { it.present }
+        if (present.isEmpty()) return
+        historyStore.save(
+            HistEntry(
+                System.currentTimeMillis(), vehicleLabel(), currentVin(), "Scan calculateurs", null,
+                present.flatMap { r -> r.dtcs.map { HistCode(r.ecu.name, it.code, it.statusLabel, it.description) } },
+                listOf("${present.size} calculateur(s) : " + present.joinToString { it.ecu.name }),
+            )
+        )
+        refreshHistory()
+    }
+
+    fun deleteHistory(e: HistEntry) {
+        historyStore.delete(e)
+        refreshHistory()
+    }
+
+    fun shareFile(f: File) = _state.update { it.copy(sharedFile = f) }
+
+    fun deleteTrip(f: File) {
+        f.delete()
+        refreshHistory()
+    }
+
+    /** Rapport PDF : dernier relevé des codes moteur + dernier scan des calculateurs. */
+    fun generateReport() {
+        val s = _state.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val fmt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE)
+            val sections = mutableListOf<PdfReport.Section>()
+            s.dtcReport?.let { r ->
+                val lines = mutableListOf<Pair<String, Boolean>>()
+                lines += when (r.milOn) {
+                    true -> "Voyant moteur : ALLUMÉ" to true
+                    false -> "Voyant moteur : éteint" to false
+                    null -> "Voyant moteur : inconnu" to false
+                }
+                r.codes.forEach { lines += "${it.code} (${it.kind.label}) – ${it.description}" to true }
+                if (r.codes.isEmpty()) lines += "Aucun code défaut moteur." to false
+                sections += PdfReport.Section("Calculateur moteur (OBD-II) – relevé de ${r.readAt}", lines)
+                r.freeze?.let { ff ->
+                    sections += PdfReport.Section(
+                        "Freeze frame" + (ff.dtc?.let { " ($it)" } ?: ""),
+                        ff.values.map { (def, v) -> "${def.label} : ${"%.${def.decimals}f".format(Locale.FRANCE, v)} ${def.unit}" to false },
+                    )
+                }
+                r.monitors?.let { m ->
+                    sections += PdfReport.Section(
+                        "Tests antipollution",
+                        m.map { "${it.name} : ${if (it.complete) "terminé" else "NON terminé"}" to !it.complete },
+                    )
+                }
+            }
+            val present = s.ecuResults.filter { it.present }
+            if (present.isNotEmpty()) {
+                sections += PdfReport.Section(
+                    "Calculateurs (${present.size})",
+                    present.flatMap { r ->
+                        val head = "${r.ecu.name} [${r.ecu.address}] : " +
+                            (if (r.dtcs.isEmpty()) (r.note ?: "aucun code") else "${r.dtcs.size} code(s)")
+                        listOf(head to r.dtcs.isNotEmpty()) +
+                            r.dtcs.map { "    ${it.code} (${it.statusLabel}) – ${it.description}" to it.active }
+                    },
+                )
+            }
+            if (sections.isEmpty()) {
+                _state.update { it.copy(dtcMessage = "Lis d'abord les codes (ou scanne les calculateurs) avant de faire le rapport.") }
+                return@launch
+            }
+            val subtitle = listOfNotNull(
+                "Véhicule : ${vehicleLabel()} – ${s.vehicle.detail}",
+                currentVin()?.let { "VIN : $it" },
+                s.batteryVoltage?.let { "Tension batterie : $it" },
+                "Date : ${fmt.format(Date())}",
+            )
+            val f = runCatching { PdfReport(getApplication()).build("Rapport de diagnostic", subtitle, sections) }
+                .getOrElse { ex ->
+                    _state.update { it.copy(dtcMessage = "Rapport impossible : ${ex.message}") }
+                    return@launch
+                }
+            _state.update { it.copy(sharedFile = f) }
+        }
+    }
+
+    // ---- Explorateur de données constructeur ------------------------------
+
+    private var exploreJob: Job? = null
+
+    fun openExplorer(ecu: EcuDef) {
+        val e = elm ?: return
+        _state.update { it.copy(explorer = ExplorerState(ecu, running = true, progress = "Identification…")) }
+        exploreJob = viewModelScope.launch(Dispatchers.IO) {
+            val ident = withPollingPaused { runCatching { e.identifyEcu(ecu) }.getOrDefault(emptyList()) }
+            _state.update { s -> s.copy(explorer = s.explorer?.copy(ident = ident, running = false, progress = null)) }
+        }
+    }
+
+    fun closeExplorer() {
+        exploreJob?.cancel()
+        _state.update { it.copy(explorer = null) }
+    }
+
+    /**
+     * Balaye une plage d'identifiants : UDS 22 (DID sur 4 chiffres hexa) ou KWP 21 (2 chiffres).
+     * Seuls les identifiants qui répondent sont listés.
+     */
+    fun explore(startHex: String, endHex: String, kwp: Boolean) {
+        val e = elm ?: return
+        val ex = _state.value.explorer ?: return
+        val start = startHex.trim().toIntOrNull(16)
+        val end = endHex.trim().ifEmpty { startHex.trim() }.toIntOrNull(16)
+        val max = if (kwp) 0xFF else 0xFFFF
+        if (start == null || end == null || start > end || end > max) {
+            val ex1 = if (kwp) "01 à 30" else "0100 à 01FF"
+            _state.update { s -> s.copy(explorer = s.explorer?.copy(progress = "Plage invalide (hexadécimal, ex. $ex1)")) }
+            return
+        }
+        if (end - start > 0x3FF) {
+            _state.update { s -> s.copy(explorer = s.explorer?.copy(progress = "Plage trop grande : 1024 identifiants maximum par passage.")) }
+            return
+        }
+        exploreJob?.cancel()
+        exploreJob = viewModelScope.launch(Dispatchers.IO) {
+            _state.update { s -> s.copy(explorer = s.explorer?.copy(running = true)) }
+            val found = mutableListOf<String>()
+            val job = this
+            withPollingPaused {
+                e.withEcu(ex.ecu) {
+                    for (id in start..end) {
+                        if (!job.isActive) break
+                        val label = if (kwp) "21%02X".format(id) else "22%04X".format(id)
+                        val progress = "$label (${id - start + 1}/${end - start + 1}) · ${found.size} trouvé(s)"
+                        _state.update { s -> s.copy(explorer = s.explorer?.copy(progress = progress)) }
+                        val d = runCatching { if (kwp) e.readLocalId(id) else e.readDid(id) }.getOrNull() ?: continue
+                        val text = ObdParser.ascii(d)
+                        val line = "$label : ${ObdParser.hex(d)}" + if (text.length >= 4) "  « $text »" else ""
+                        found += line
+                        _state.update { s -> s.copy(explorer = s.explorer?.let { x -> x.copy(results = x.results + line) }) }
+                    }
+                }
+            }
+            _state.update { s ->
+                s.copy(explorer = s.explorer?.copy(running = false, progress = "Terminé : ${found.size} identifiant(s) répondent."))
+            }
+        }
+    }
+
+    fun stopExplore() {
+        exploreJob?.cancel()
+        _state.update { s -> s.copy(explorer = s.explorer?.copy(running = false, progress = "Arrêté.")) }
+    }
+
+    fun clearExplorerResults() = _state.update { s -> s.copy(explorer = s.explorer?.copy(results = emptyList(), progress = null)) }
+
+    /** Exporte l'identification et les résultats en texte (pour les garder ou me les envoyer). */
+    fun shareExplorer() {
+        val ex = _state.value.explorer ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
+            val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.FRANCE).format(Date())
+            val f = File(dir, "explorateur_${ex.ecu.address}_$stamp.txt")
+            f.writeText(
+                buildString {
+                    appendLine("Diag Auto – explorateur – ${vehicleLabel()} – calculateur ${ex.ecu.name} (${ex.ecu.address})")
+                    ex.ident.forEach { (k, v) -> appendLine("$k : $v") }
+                    appendLine()
+                    ex.results.forEach { appendLine(it) }
+                },
+                Charsets.UTF_8,
+            )
+            _state.update { it.copy(sharedFile = f) }
+        }
+    }
+
 
     override fun onCleared() {
         pollJob?.cancel()

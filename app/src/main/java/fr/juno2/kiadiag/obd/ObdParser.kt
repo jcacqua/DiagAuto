@@ -223,6 +223,26 @@ object ObdParser {
         return out
     }
 
+    /** Données d'une réponse UDS 62 <DID haut> <DID bas> <données>, ou null. */
+    fun parseDid(response: String, did: Int): IntArray? {
+        val p = payloads(response).firstOrNull {
+            it.size >= 3 && it[0] == 0x62 && it[1] == (did shr 8) && it[2] == (did and 0xFF)
+        } ?: return null
+        return p.copyOfRange(3, p.size)
+    }
+
+    /** Données d'une réponse KWP 61 <identifiant local> <données>, ou null. */
+    fun parseLocalId(response: String, id: Int): IntArray? {
+        val p = payloads(response).firstOrNull { it.size >= 2 && it[0] == 0x61 && it[1] == id } ?: return null
+        return p.copyOfRange(2, p.size)
+    }
+
+    /** Texte lisible d'une donnée (références, versions...) : caractères imprimables seulement. */
+    fun ascii(data: IntArray): String =
+        data.filter { it in 0x20..0x7E }.map { it.toChar() }.joinToString("").trim()
+
+    fun hex(data: IntArray): String = data.joinToString(" ") { "%02X".format(it) }
+
     /** Libellé français d'un code de réponse négative UDS. */
     fun nrcLabel(nrc: Int): String = when (nrc) {
         0x10 -> "refus général"

@@ -196,12 +196,40 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
                     if (header == 0x7E0) { stored.clear(); pending.clear() }
                     "54"
                 }
+                cmd.length == 6 && cmd.startsWith("22") -> {
+                    val did = cmd.substring(2).toInt(16)
+                    simDid(header, did)?.let { data ->
+                        val bytes = intArrayOf(0x62, did shr 8, did and 0xFF) + data
+                        if (bytes.size <= 7) hex(*bytes) else multiFrame(bytes)
+                    } ?: "7F2231"
+                }
+                cmd.length == 4 && cmd.startsWith("21") -> {
+                    val id = cmd.substring(2).toInt(16)
+                    if (id == 0x01 && header == 0x7E1) multiFrame(intArrayOf(0x61, 0x01) + IntArray(20) { (it * 37 + 11) and 0xFF })
+                    else "7F2112"
+                }
                 // Le calculateur moteur répond aussi aux requêtes OBD en adressage direct.
                 header == 0x7E0 -> respondObd(cmd)
                 else -> "7F" + cmd.take(2) + "11"
             }
         }
         return respondObd(cmd)
+    }
+
+    /** Identification et quelques données « constructeur » fictives pour tester l'explorateur. */
+    private fun simDid(ecu: Int, did: Int): IntArray? {
+        fun ascii(s: String) = s.map { it.code }.toIntArray()
+        val addr = "%03X".format(ecu)
+        return when (did) {
+            0xF187 -> ascii("SIM$addr-0001")
+            0xF189 -> ascii("SW 1.0.${ecu and 0xF}")
+            0xF18A -> ascii(if (vehicle == Vehicle.TOYOTA_YARIS_CROSS) "DENSO" else "HYUNDAI KEFICO")
+            0xF18C -> ascii("SN${ecu}2024")
+            0xF190 -> ascii(vin)
+            0xF191 -> ascii("HW-$addr-A")
+            in 0x0100..0x0104 -> if (ecu == 0x7E1 || ecu == 0x7E2) intArrayOf(did and 0xFF, 0x5A, (t() * 10).toInt() and 0xFF) else null
+            else -> null
+        }
     }
 
     private fun respondObd(cmd: String): String {

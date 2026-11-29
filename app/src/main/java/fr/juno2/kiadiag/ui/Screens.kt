@@ -24,6 +24,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -54,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.Switch
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -83,6 +87,7 @@ import fr.juno2.kiadiag.obd.DtcKind
 import fr.juno2.kiadiag.obd.EcuDtc
 import fr.juno2.kiadiag.obd.EcuResult
 import fr.juno2.kiadiag.obd.Vehicle
+import fr.juno2.kiadiag.data.HistEntry
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 
@@ -136,7 +141,7 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
                     )
                     NavigationBarItem(
                         selected = state.tab == 3, onClick = { vm.selectTab(3) },
-                        icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, label = { Text("Journal") },
+                        icon = { Icon(Icons.Default.Menu, null) }, label = { Text("Plus") },
                     )
                 }
             }
@@ -159,13 +164,25 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
             if (connected == null) {
-                ConnectScreen(state, vm, onScanRequested)
+                var showHistory by remember { mutableStateOf(false) }
+                if (showHistory) {
+                    Column {
+                        TextButton(onClick = { showHistory = false }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Retour")
+                        }
+                        MoreScreen(state, vm)
+                    }
+                } else {
+                    ConnectScreen(state, vm, onScanRequested, onOpenHistory = { showHistory = true })
+                }
             } else {
                 when (state.tab) {
                     0 -> DashboardScreen(state, connected, vm::toggleRecording)
                     1 -> DtcScreen(state, vm)
                     2 -> EcuScreen(state, vm)
-                    else -> LogScreen(state.log, vm::clearLog)
+                    else -> MoreScreen(state, vm)
                 }
             }
             }
@@ -183,6 +200,7 @@ fun ShareFileEffect(file: java.io.File?, onDone: () -> Unit) {
         val mime = when (f.extension.lowercase()) {
             "csv" -> "text/csv"
             "pdf" -> "application/pdf"
+            "txt" -> "text/plain"
             else -> "*/*"
         }
         val send = Intent(Intent.ACTION_SEND)
@@ -219,13 +237,20 @@ private fun VehiclePicker(selected: Vehicle, enabled: Boolean, onSelect: (Vehicl
 }
 
 @Composable
-private fun ConnectScreen(state: UiState, vm: MainViewModel, onScanRequested: () -> Unit) {
+private fun ConnectScreen(state: UiState, vm: MainViewModel, onScanRequested: () -> Unit, onOpenHistory: () -> Unit) {
     val connecting = state.connection is ConnState.Connecting
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item { VehiclePicker(state.vehicle, enabled = !connecting, onSelect = vm::selectVehicle) }
+        if (state.history.isNotEmpty() || state.trips.isNotEmpty()) {
+            item {
+                OutlinedButton(onClick = onOpenHistory) {
+                    Text("Historique (${state.history.size}) · Trajets (${state.trips.size})")
+                }
+            }
+        }
         state.lastDevice?.let { last ->
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
@@ -453,6 +478,11 @@ private fun DtcScreen(state: UiState, vm: MainViewModel) {
                         Spacer(Modifier.width(8.dp))
                         Text("Effacer")
                     }
+                    OutlinedButton(onClick = vm::generateReport, enabled = !state.dtcBusy && report != null) {
+                        Icon(Icons.Default.Share, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("PDF")
+                    }
                 }
                 if (state.dtcBusy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
             }
@@ -481,7 +511,7 @@ private fun DtcScreen(state: UiState, vm: MainViewModel) {
                     }
                 }
             }
-            items(report.codes, key = { it.kind.name + it.code }) { DtcCard(it) }
+            items(report.codes, key = { it.kind.name + it.code }) { DtcCard(it, state.firstSeen[it.code]) }
             report.freeze?.let { ff -> item { FreezeFrameCard(ff) } }
             report.monitors?.let { m -> item { MonitorsCard(m) } }
             item {
@@ -560,9 +590,15 @@ private fun MonitorsCard(monitors: List<fr.juno2.kiadiag.obd.ObdParser.Monitor>)
 }
 
 @Composable
-private fun DtcCard(d: Dtc) {
+private fun DtcCard(d: Dtc, firstSeen: Long? = null) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
+            if (firstSeen != null && System.currentTimeMillis() - firstSeen > 3_600_000) {
+                Text(
+                    "Déjà relevé le " + java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.FRANCE).format(java.util.Date(firstSeen)),
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error,
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(d.code, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.width(12.dp))
@@ -587,6 +623,7 @@ private fun DtcCard(d: Dtc) {
 
 @Composable
 private fun EcuScreen(state: UiState, vm: MainViewModel) {
+    state.explorer?.let { ExplorerScreen(it, vm); return }
     var toClear by remember { mutableStateOf<EcuResult?>(null) }
     val present = state.ecuResults.filter { it.present }
 
@@ -618,7 +655,9 @@ private fun EcuScreen(state: UiState, vm: MainViewModel) {
             }
         }
         state.ecuMessage?.let { msg -> item { Text(msg, color = MaterialTheme.colorScheme.primary) } }
-        items(present, key = { it.ecu.address }) { r -> EcuCard(r, enabled = !state.ecuScanning, onClear = { toClear = r }) }
+        items(present, key = { it.ecu.address }) { r ->
+            EcuCard(r, enabled = !state.ecuScanning, onClear = { toClear = r }, onExplore = { vm.openExplorer(r.ecu) })
+        }
         val absent = state.ecuResults.filter { !it.present }
         if (absent.isNotEmpty() && !state.ecuScanning) {
             item {
@@ -652,7 +691,7 @@ private fun EcuScreen(state: UiState, vm: MainViewModel) {
 }
 
 @Composable
-private fun EcuCard(r: EcuResult, enabled: Boolean, onClear: () -> Unit) {
+private fun EcuCard(r: EcuResult, enabled: Boolean, onClear: () -> Unit, onExplore: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -677,12 +716,19 @@ private fun EcuCard(r: EcuResult, enabled: Boolean, onClear: () -> Unit) {
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 EcuDtcRow(d)
             }
-            if (r.dtcs.isNotEmpty() && r.protocol != null) {
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(onClick = onClear, enabled = enabled) {
-                    Icon(Icons.Default.Delete, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Effacer les codes")
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (r.dtcs.isNotEmpty() && r.protocol != null) {
+                    OutlinedButton(onClick = onClear, enabled = enabled) {
+                        Icon(Icons.Default.Delete, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Effacer")
+                    }
+                }
+                OutlinedButton(onClick = onExplore, enabled = enabled) {
+                    Icon(Icons.Default.Search, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Infos / données")
                 }
             }
         }
@@ -704,6 +750,165 @@ private fun EcuDtcRow(d: EcuDtc) {
         Text(d.description, style = MaterialTheme.typography.bodySmall)
     }
 }
+
+@Composable
+private fun ExplorerScreen(ex: ExplorerState, vm: MainViewModel) {
+    var start by remember { mutableStateOf("0100") }
+    var end by remember { mutableStateOf("01FF") }
+    var kwp by remember { mutableStateOf(false) }
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = vm::closeExplorer) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Retour") }
+                Column {
+                    Text(ex.ecu.name, fontWeight = FontWeight.SemiBold)
+                    Text("Adresse ${ex.ecu.address}", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+        item {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Identification", fontWeight = FontWeight.SemiBold)
+                    if (ex.ident.isEmpty() && !ex.running) Text("Non disponible pour ce calculateur.", style = MaterialTheme.typography.bodySmall)
+                    ex.ident.forEach { (k, v) ->
+                        Row {
+                            Text(k, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            Text(v, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Explorateur de données", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Interroge une plage d'identifiants et liste ceux qui répondent. Sert à trouver les données " +
+                            "propres au constructeur (températures de la boîte, batterie hybride, pression des pneus…). " +
+                            "Lecture seule : rien n'est modifié dans la voiture.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !kwp, onClick = { kwp = false; start = "0100"; end = "01FF" }, label = { Text("UDS (22)") })
+                        FilterChip(selected = kwp, onClick = { kwp = true; start = "01"; end = "3F" }, label = { Text("KWP (21)") })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(start, { start = it.uppercase() }, Modifier.weight(1f), label = { Text("De") }, singleLine = true)
+                        OutlinedTextField(end, { end = it.uppercase() }, Modifier.weight(1f), label = { Text("À") }, singleLine = true)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (ex.running) {
+                            Button(onClick = vm::stopExplore) { Text("Arrêter") }
+                        } else {
+                            Button(onClick = { vm.explore(start, end, kwp) }) { Text("Explorer") }
+                        }
+                        OutlinedButton(onClick = vm::shareExplorer, enabled = !ex.running && (ex.results.isNotEmpty() || ex.ident.isNotEmpty())) {
+                            Icon(Icons.Default.Share, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Partager")
+                        }
+                    }
+                    if (ex.running) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    ex.progress?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        }
+        items(ex.results) { line ->
+            Text(line, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plus : historique, trajets, journal
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun MoreScreen(state: UiState, vm: MainViewModel) {
+    var section by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) { vm.refreshHistory() }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = section == 0, onClick = { section = 0 }, label = { Text("Historique") })
+            FilterChip(selected = section == 1, onClick = { section = 1 }, label = { Text("Trajets") })
+            FilterChip(selected = section == 2, onClick = { section = 2 }, label = { Text("Journal") })
+        }
+        when (section) {
+            0 -> HistoryList(state.history, vm::deleteHistory)
+            1 -> TripsList(state.trips, vm::shareFile, vm::deleteTrip)
+            else -> LogScreen(state.log, vm::clearLog)
+        }
+    }
+}
+
+@Composable
+private fun HistoryList(entries: List<HistEntry>, onDelete: (HistEntry) -> Unit) {
+    val fmt = remember { java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale.FRANCE) }
+    if (entries.isEmpty()) {
+        Text(
+            "Aucun diagnostic enregistré. Chaque lecture des codes ou scan des calculateurs est ajouté ici.",
+            Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium,
+        )
+        return
+    }
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(entries, key = { it.time }) { e ->
+            var open by remember { mutableStateOf(false) }
+            Card(Modifier.fillMaxWidth().clickable { open = !open }) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${fmt.format(java.util.Date(e.time))} · ${e.kind}", fontWeight = FontWeight.SemiBold)
+                            Text(e.vehicle, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text(
+                            if (e.codes.isEmpty()) "OK" else "${e.codes.size} code(s)",
+                            color = if (e.codes.isEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    if (open) {
+                        e.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        e.codes.forEach { c ->
+                            HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                            Text("${c.code} · ${c.status} · ${c.source}", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text(c.description, style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = { onDelete(e) }) { Text("Supprimer") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TripsList(trips: List<java.io.File>, onShare: (java.io.File) -> Unit, onDelete: (java.io.File) -> Unit) {
+    if (trips.isEmpty()) {
+        Text(
+            "Aucun trajet enregistré. Lance « Enregistrer le trajet » depuis l'onglet Direct.",
+            Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium,
+        )
+        return
+    }
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(trips, key = { it.name }) { f ->
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(f.name, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Text("${f.length() / 1024} Ko", style = MaterialTheme.typography.bodySmall)
+                    }
+                    IconButton(onClick = { onShare(f) }) { Icon(Icons.Default.Share, "Partager") }
+                    IconButton(onClick = { onDelete(f) }) { Icon(Icons.Default.Delete, "Supprimer") }
+                }
+            }
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Journal
