@@ -17,6 +17,8 @@ import fr.juno2.kiadiag.bt.BleTransport
 import fr.juno2.kiadiag.bt.ClassicBtTransport
 import fr.juno2.kiadiag.data.Alerts
 import fr.juno2.kiadiag.data.HistCode
+import fr.juno2.kiadiag.data.LiveBus
+import fr.juno2.kiadiag.data.LiveValue
 import fr.juno2.kiadiag.data.HistEntry
 import fr.juno2.kiadiag.data.History
 import fr.juno2.kiadiag.data.PdfReport
@@ -165,6 +167,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         refreshHistory()
         tryAutoConnect()
+        // Recopie l'état utile vers Android Auto.
+        viewModelScope.launch {
+            var lastAlert: String? = null
+            state.collect { s ->
+                val newAlert = s.alert != null && s.alert != lastAlert
+                lastAlert = s.alert
+                LiveBus.publish { live ->
+                    live.copy(
+                        vehicle = s.vehicle.label,
+                        connected = s.connection is ConnState.Connected,
+                        status = when (val c = s.connection) {
+                            is ConnState.Connected -> "Connecté · ${c.label}"
+                            is ConnState.Connecting -> "Connexion à ${c.label}…"
+                            is ConnState.Failed -> c.message
+                            ConnState.Disconnected -> "Non connecté"
+                        },
+                        values = s.gauges.map { LiveValue(it.label, it.value, it.unit, it.warning) },
+                        engineCodes = s.dtcReport?.codes?.size,
+                        alert = s.alert,
+                        alertTime = if (newAlert) System.currentTimeMillis() else live.alertTime,
+                    )
+                }
+            }
+        }
     }
 
     private fun log(line: String) {
