@@ -16,6 +16,16 @@ android {
         versionName = "0.3"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // Clé fixe : chaque build GitHub peut mettre à jour l'appli déjà installée.
+            storeFile = file("debug-fixe.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
