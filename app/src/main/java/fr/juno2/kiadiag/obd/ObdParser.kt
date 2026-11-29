@@ -1,0 +1,151 @@
+package fr.juno2.kiadiag.obd
+
+/**
+ * Décodage des réponses texte de l'ELM327 (espaces désactivés : ATS0, en-têtes masqués : ATH0).
+ * Code sans dépendance Android, testable sur la JVM.
+ */
+object ObdParser {
+
+    private val ERRORS = listOf(
+        "NO DATA", "UNABLE TO CONNECT", "CAN ERROR", "BUS ERROR", "BUS INIT", "STOPPED",
+        "ERROR", "FB ERROR", "DATA ERROR", "BUFFER FULL", "?"
+    )
+
+    fun isError(response: String): Boolean {
+        val r = response.trim().uppercase()
+        if (r.isEmpty()) return true
+        return ERRORS.any { r.contains(it) } && payloads(r).isEmpty()
+    }
+
+    private fun isHex(s: String) = s.isNotEmpty() && s.all { it in '0'..'9' || it in 'A'..'F' }
+
+    private fun hexBytes(s: String): List<Int> =
+        if (s.length % 2 != 0) emptyList() else s.chunked(2).map { it.toInt(16) }
+
+    private val frameRe = Regex("^([0-9A-F]):([0-9A-F]+)$")
+    private val lengthRe = Regex("^[0-9A-F]{3}$")
+
+    /**
+     * Découpe une réponse en messages (tableaux d'octets).
+     * Gère les réponses simples ("410C1AF8") et les réponses CAN multi-trames :
+     *   014
+     *   0:490201534D49
+     *   1:4D554C41544555
+     */
+    fun payloads(response: String): List<IntArray> {
+        val lines = response.split('\n', '\r')
+            .map { it.trim().replace(" ", "").uppercase() }
+            .filter { it.isNotEmpty() }
+
+        val result = mutableListOf<IntArray>()
+        var current: MutableList<Int>? = null
+        var expected = -1
+
+        fun flush() {
+            current?.let { bytes ->
+                val out = if (expected > 0 && bytes.size > expected) bytes.take(expected) else bytes
+                if (out.isNotEmpty()) result += out.toIntArray()
+            }
+            current = null
+            expected = -1
+        }
+
+        for (line in lines) {
+            val frame = frameRe.matchEntire(line)
+            when {
+                frame != null -> {
+                    val index = frame.groupValues[1]
+                    if (index == "0" && !current.isNullOrEmpty()) {
+                        val keep = expected
+                        flush()
+                        expected = keep
+                    }
+                    val list = current ?: mutableListOf<Int>().also { current = it }
+                    list.addAll(hexBytes(frame.groupValues[2]))
+                }
+                lengthRe.matches(line) -> {
+                    flush()
+                    expected = line.toInt(16)
+                    current = mutableListOf()
+                }
+                isHex(line) && line.length % 2 == 0 -> {
+                    flush()
+                    result += hexBytes(line).toIntArray()
+                }
+                else -> Unit // "SEARCHING...", "OK", etc.
+            }
+        }
+        flush()
+        return result
+    }
+
+    /** Octets de données d'un PID en mode 01 (sans 41 et le numéro du PID), ou null. */
+    fun pidData(response: String, pid: Int): IntArray? {
+        val p = payloads(response).firstOrNull { it.size >= 3 && it[0] == 0x41 && it[1] == pid } ?: return null
+        return p.copyOfRange(2, p.size)
+    }
+
+    /** PIDs supportés à partir d'une réponse 0100 / 0120 / 0140... */
+    fun supportedPids(response: String, base: Int): Set<Int> {
+        val out = mutableSetOf<Int>()
+        for (p in payloads(response)) {
+            if (p.size < 6 || p[0] != 0x41 || p[1] != base) continue
+            val word = (p[2].toLong() shl 24) or (p[3].toLong() shl 16) or (p[4].toLong() shl 8) or p[5].toLong()
+            for (i in 0 until 32) {
+                if ((word shr (31 - i)) and 1L == 1L) out += base + i + 1
+            }
+        }
+        return out
+    }
+
+    /** Convertit deux octets en code défaut lisible, ex. 0x03 0x01 -> P0301. */
+    fun decodeDtc(a: Int, b: Int): String {
+        val type = "PCBU"[(a shr 6) and 0x03]
+        val d1 = (a shr 4) and 0x03
+        return "%c%d%X%02X".format(type, d1, a and 0x0F, b)
+    }
+
+    /**
+     * Codes défaut d'une réponse mode 03 (mémorisés), 07 (en attente) ou 0A (permanents).
+     * [mode] = 0x03, 0x07 ou 0x0A.
+     */
+    fun parseDtcs(response: String, mode: Int): List<String> {
+        val respMode = mode + 0x40
+        val codes = linkedSetOf<String>()
+        for (p in payloads(response)) {
+            if (p.isEmpty() || p[0] != respMode) continue
+            var body = p.drop(1)
+            // En CAN, le premier octet est le nombre de codes.
+            if (body.size % 2 == 1) body = body.drop(1)
+            var i = 0
+            while (i + 1 < body.size) {
+                val a = body[i]
+                val b = body[i + 1]
+                if (a != 0 || b != 0) codes += decodeDtc(a, b)
+                i += 2
+            }
+        }
+        return codes.toList()
+    }
+
+    /** Numéro de série (VIN) à partir d'une réponse 0902. */
+    fun parseVin(response: String): String? {
+        val bytes = mutableListOf<Int>()
+        for (p in payloads(response)) {
+            if (p.size > 3 && p[0] == 0x49 && p[1] == 0x02) bytes.addAll(p.drop(3))
+        }
+        val vin = bytes.filter { it in 0x21..0x7E }.map { it.toChar() }.joinToString("")
+        return if (vin.length >= 17) vin.takeLast(17) else vin.ifEmpty { null }
+    }
+
+    /** Statut moteur (PID 0101) : voyant allumé et nombre de codes mémorisés. */
+    fun parseMilStatus(response: String): Pair<Boolean, Int>? {
+        val d = pidData(response, 0x01) ?: return null
+        if (d.isEmpty()) return null
+        return Pair(d[0] and 0x80 != 0, d[0] and 0x7F)
+    }
+
+    /** Tension renvoyée par ATRV, ex. "12.4V" -> 12.4 */
+    fun parseVoltage(response: String): Double? =
+        Regex("(\\d+(?:\\.\\d+)?)\\s*V", RegexOption.IGNORE_CASE).find(response)?.groupValues?.get(1)?.toDoubleOrNull()
+}
