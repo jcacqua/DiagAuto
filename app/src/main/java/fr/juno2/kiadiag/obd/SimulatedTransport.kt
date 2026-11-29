@@ -52,6 +52,13 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
         )
     }
     private var header = 0x7DF
+    private var monitorsReset = false
+    /** Valeurs « figées » au moment du défaut P0301 (moteur chaud, en charge). */
+    private val freeze = mapOf(
+        Pids.RPM to intArrayOf(0x2E, 0xE0), Pids.SPEED to intArrayOf(87), Pids.COOLANT to intArrayOf(131),
+        Pids.LOAD to intArrayOf(178), Pids.MAP to intArrayOf(152), Pids.THROTTLE to intArrayOf(120),
+        Pids.STFT to intArrayOf(137), Pids.LTFT to intArrayOf(138), Pids.IAT to intArrayOf(70),
+    )
 
     private val vin = when (vehicle) {
         Vehicle.KIA_XCEED -> "SIMULATEUR0XCEED1"
@@ -120,7 +127,11 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
             Pids.ECU_VOLTAGE -> 14120.let { intArrayOf(it shr 8, it and 0xFF) }
             Pids.AMBIENT -> intArrayOf(9 + 40)
             Pids.OIL_TEMP -> intArrayOf((coolant() - 5).roundToInt() + 40)
-            0x01 -> intArrayOf((if (stored.isNotEmpty()) 0x80 else 0) or stored.size, 0x07, 0x65, 0x00)
+            0x01 -> intArrayOf(
+                (if (stored.isNotEmpty()) 0x80 else 0) or stored.size,
+                0x07, 0x65,
+                if (monitorsReset) 0x25 else 0x00, // après effacement : catalyseur, EVAP, lambda à refaire
+            )
             else -> null
         }
     }
@@ -198,7 +209,13 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
             cmd == "03" -> dtcResponse(0x03, stored)
             cmd == "07" -> dtcResponse(0x07, pending)
             cmd == "0A" -> dtcResponse(0x0A, emptyList())
-            cmd == "04" -> { stored.clear(); pending.clear(); "44" }
+            cmd == "04" -> { stored.clear(); pending.clear(); monitorsReset = true; "44" }
+            cmd == "020200" -> if (stored.isEmpty()) "4202000000" else hex(0x42, 0x02, 0x00, stored[0].first, stored[0].second)
+            cmd.startsWith("02") && cmd.length == 6 -> {
+                val pid = cmd.substring(2, 4).toIntOrNull(16) ?: return "?"
+                val data = if (stored.isEmpty()) null else freeze[pid]
+                if (data == null) "NO DATA" else hex(0x42, pid, 0x00, *data)
+            }
             cmd == "0902" -> multiFrame(intArrayOf(0x49, 0x02, 0x01) + vin.map { it.code }.toIntArray())
             cmd.startsWith("01") && cmd.length >= 4 -> {
                 val pid = cmd.substring(2, 4).toIntOrNull(16) ?: return "?"

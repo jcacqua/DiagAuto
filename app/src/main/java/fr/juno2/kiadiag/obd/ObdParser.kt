@@ -149,6 +149,46 @@ object ObdParser {
     fun parseVoltage(response: String): Double? =
         Regex("(\\d+(?:\\.\\d+)?)\\s*V", RegexOption.IGNORE_CASE).find(response)?.groupValues?.get(1)?.toDoubleOrNull()
 
+    // ---- Moniteurs antipollution (PID 0101) et freeze frame (mode 02) -------
+
+    data class Monitor(val name: String, val complete: Boolean)
+
+    /**
+     * Tests antipollution disponibles sur ce véhicule et leur état (terminé ou non).
+     * Codage SAE J1979, moteur essence (allumage commandé).
+     */
+    fun parseMonitors(response: String): List<Monitor>? {
+        val d = pidData(response, 0x01) ?: return null
+        if (d.size < 4) return null
+        val b = d[1]; val c = d[2]; val e = d[3]
+        val out = mutableListOf<Monitor>()
+        val continuous = listOf("Ratés d'allumage", "Système d'alimentation", "Composants")
+        for (i in 0..2) if (b and (1 shl i) != 0) out += Monitor(continuous[i], b and (1 shl (i + 4)) == 0)
+        val diesel = b and 0x08 != 0
+        val names = if (!diesel) listOf(
+            "Catalyseur", "Catalyseur chauffé", "Vapeurs d'essence (EVAP)", "Air secondaire",
+            "Climatisation", "Sondes lambda", "Chauffage des sondes lambda", "EGR / distribution variable",
+        ) else listOf(
+            "Catalyseur NMHC", "Catalyseur NOx / SCR", "Monitor 2", "Pression de suralimentation",
+            "Monitor 4", "Capteur de gaz d'échappement", "Filtre à particules", "EGR / distribution variable",
+        )
+        for (i in 0..7) if (c and (1 shl i) != 0) out += Monitor(names[i], e and (1 shl i) == 0)
+        return out
+    }
+
+    /** Code défaut qui a déclenché l'enregistrement du freeze frame (réponse à 020200). */
+    fun parseFreezeDtc(response: String): String? {
+        val p = payloads(response).firstOrNull { it.size >= 5 && it[0] == 0x42 && it[1] == 0x02 } ?: return null
+        if (p[3] == 0 && p[4] == 0) return null
+        return decodeDtc(p[3], p[4])
+    }
+
+    /** Octets d'un PID dans le freeze frame (réponse 42 <pid> <trame> <données>). */
+    fun freezeData(response: String, pid: Int): IntArray? {
+        val p = payloads(response).firstOrNull { it.size >= 4 && it[0] == 0x42 && it[1] == pid } ?: return null
+        return p.copyOfRange(3, p.size)
+    }
+
     // ---- Diagnostic constructeur (UDS / KWP2000) ---------------------------
 
     data class RawEcuDtc(val code: String, val ftb: Int?, val status: Int)

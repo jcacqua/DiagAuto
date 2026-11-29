@@ -1,21 +1,28 @@
 package fr.juno2.kiadiag.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Application
-import android.content.Context
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import fr.juno2.kiadiag.bt.BleTransport
 import fr.juno2.kiadiag.bt.ClassicBtTransport
+import fr.juno2.kiadiag.data.Alerts
+import fr.juno2.kiadiag.data.TripRecorder
 import fr.juno2.kiadiag.obd.Dtc
 import fr.juno2.kiadiag.obd.DtcKind
-import fr.juno2.kiadiag.obd.Elm327
 import fr.juno2.kiadiag.obd.EcuResult
 import fr.juno2.kiadiag.obd.Ecus
+import fr.juno2.kiadiag.obd.Elm327
+import fr.juno2.kiadiag.obd.ObdParser
 import fr.juno2.kiadiag.obd.ObdTransport
 import fr.juno2.kiadiag.obd.Pids
 import fr.juno2.kiadiag.obd.SimulatedTransport
@@ -24,17 +31,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class DeviceItem(val name: String, val address: String, val isBle: Boolean)
+data class DeviceItem(val name: String, val address: String, val isBle: Boolean) {
+    fun encode() = "$name|$address|$isBle"
+
+    companion object {
+        fun decode(s: String?): DeviceItem? {
+            val p = s?.split('|') ?: return null
+            if (p.size != 3) return null
+            return DeviceItem(p[0], p[1], p[2].toBoolean())
+        }
+    }
+}
 
 sealed interface ConnState {
     data object Disconnected : ConnState
@@ -49,24 +67,39 @@ sealed interface ConnState {
     data class Failed(val message: String) : ConnState
 }
 
-data class Gauge(val label: String, val value: String, val unit: String)
+/** Une valeur du tableau de bord, avec son historique récent pour la courbe. */
+data class Gauge(
+    val label: String,
+    val value: String,
+    val unit: String,
+    val history: List<Float> = emptyList(),
+    val warning: Boolean = false,
+)
 
 data class DtcReport(
     val milOn: Boolean?,
     val storedCount: Int?,
     val codes: List<Dtc>,
     val readAt: String,
+    val monitors: List<ObdParser.Monitor>? = null,
+    val freeze: Elm327.FreezeFrame? = null,
 )
 
 data class UiState(
     val vehicle: Vehicle = Vehicle.KIA_XCEED,
     val connection: ConnState = ConnState.Disconnected,
     val devices: List<DeviceItem> = emptyList(),
+    val lastDevice: DeviceItem? = null,
+    val autoConnect: Boolean = true,
     val scanning: Boolean = false,
     val btMessage: String? = null,
     val tab: Int = 0,
     val gauges: List<Gauge> = emptyList(),
     val batteryVoltage: String? = null,
+    val alert: String? = null,
+    val recording: Boolean = false,
+    val recordedRows: Int = 0,
+    val sharedFile: File? = null,
     val dtcBusy: Boolean = false,
     val dtcReport: DtcReport? = null,
     val dtcMessage: String? = null,
@@ -81,18 +114,37 @@ data class UiState(
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("diag", Context.MODE_PRIVATE)
-    private val _state = MutableStateFlow(UiState(vehicle = Vehicle.fromName(prefs.getString("vehicle", null))))
+    private val _state = MutableStateFlow(
+        UiState(
+            vehicle = Vehicle.fromName(prefs.getString("vehicle", null)),
+            lastDevice = DeviceItem.decode(prefs.getString("lastDevice", null)),
+            autoConnect = prefs.getBoolean("autoConnect", true),
+        )
+    )
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private val btAdapter = app.getSystemService(BluetoothManager::class.java)?.adapter
+    private val alerts = Alerts(app)
+    private val recorder = TripRecorder(app)
+
     private var transport: ObdTransport? = null
     private var elm: Elm327? = null
+    private var currentDevice: DeviceItem? = null
     private var supported: Set<Int> = emptySet()
     private var pollJob: Job? = null
     private var connectJob: Job? = null
+    private var ecuJob: Job? = null
+    private var userDisconnected = false
+
+    private val history = mutableMapOf<String, ArrayDeque<Float>>()
+    private var lastMilCount: Int? = null
 
     private val logLines = ArrayDeque<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.FRANCE)
+
+    init {
+        tryAutoConnect()
+    }
 
     private fun log(line: String) {
         val snapshot = synchronized(logLines) {
@@ -108,16 +160,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(log = emptyList()) }
     }
 
-    // ---- Véhicule ----------------------------------------------------------
+    // ---- Réglages ----------------------------------------------------------
 
     fun selectVehicle(v: Vehicle) {
         prefs.edit().putString("vehicle", v.name).apply()
         _state.update { it.copy(vehicle = v) }
     }
 
+    fun setAutoConnect(on: Boolean) {
+        prefs.edit().putBoolean("autoConnect", on).apply()
+        _state.update { it.copy(autoConnect = on) }
+    }
+
+    fun dismissAlert() = _state.update { it.copy(alert = null) }
+
     // ---- Appareils Bluetooth ---------------------------------------------
 
     fun isBluetoothEnabled() = btAdapter?.isEnabled == true
+
+    private fun hasBtPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= 31) Manifest.permission.BLUETOOTH_CONNECT else Manifest.permission.BLUETOOTH
+        return ContextCompat.checkSelfPermission(getApplication(), perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /** Au lancement : reconnexion automatique au dernier adaptateur utilisé. */
+    fun tryAutoConnect() {
+        val s = _state.value
+        val last = s.lastDevice ?: return
+        if (!s.autoConnect || s.connection is ConnState.Connected || s.connection is ConnState.Connecting) return
+        if (!hasBtPermission() || !isBluetoothEnabled()) return
+        log("Reconnexion automatique à ${last.name}")
+        connect(last)
+    }
 
     fun scanDevices() {
         val adapter = btAdapter
@@ -139,7 +213,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(btMessage = "Autorisation Bluetooth refusée.") }
             return
         }
-        _state.update { it.copy(devices = found.values.toList(), scanning = true, btMessage = null) }
+        _state.update { it.copy(devices = sortDevices(found.values), scanning = true, btMessage = null) }
 
         val scanner = adapter.bluetoothLeScanner
         if (scanner == null) {
@@ -175,51 +249,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Connexion --------------------------------------------------------
 
+    private fun openSession(device: DeviceItem?, vehicle: Vehicle): Pair<ObdTransport, Elm327> {
+        val t = when {
+            device == null -> SimulatedTransport(vehicle)
+            device.isBle -> BleTransport(getApplication(), btAdapter!!.getRemoteDevice(device.address))
+            else -> ClassicBtTransport(btAdapter!!.getRemoteDevice(device.address))
+        }
+        try {
+            runCatching { btAdapter?.cancelDiscovery() }
+            t.open()
+            log("Lien établi, initialisation de l'ELM327…")
+            val e = Elm327(t, ::log)
+            e.brand = vehicle.brand
+            e.initialize(vehicle.protocol)
+            return t to e
+        } catch (ex: Exception) {
+            runCatching { t.close() }
+            throw ex
+        }
+    }
+
     /** [device] = null pour le simulateur. */
     fun connect(device: DeviceItem?) {
         if (_state.value.connection is ConnState.Connecting) return
+        userDisconnected = false
         val vehicle = _state.value.vehicle
         val label = device?.name ?: "Simulateur"
         _state.update {
-            it.copy(connection = ConnState.Connecting(label), dtcReport = null, gauges = emptyList(), ecuResults = emptyList(), ecuMessage = null)
+            it.copy(
+                connection = ConnState.Connecting(label), dtcReport = null, gauges = emptyList(),
+                ecuResults = emptyList(), ecuMessage = null,
+            )
         }
         connectJob = viewModelScope.launch(Dispatchers.IO) {
-            var t: ObdTransport? = null
             try {
                 log("Connexion à $label…")
-                t = when {
-                    device == null -> SimulatedTransport(vehicle)
-                    device.isBle -> BleTransport(getApplication(), btAdapter!!.getRemoteDevice(device.address))
-                    else -> ClassicBtTransport(btAdapter!!.getRemoteDevice(device.address))
-                }
-                runCatching { btAdapter?.cancelDiscovery() }
-                t.open()
-                log("Lien établi, initialisation de l'ELM327…")
-                val e = Elm327(t, ::log)
-                e.brand = vehicle.brand
-                e.initialize(vehicle.protocol)
+                val (t, e) = openSession(device, vehicle)
                 supported = e.supportedPids()
                 log("PIDs supportés : " + supported.sorted().joinToString(" ") { "%02X".format(it) })
                 val vin = runCatching { e.readVin() }.getOrNull()
                 transport = t
                 elm = e
-                _state.update {
-                    it.copy(
-                        connection = ConnState.Connected(label, e.version, e.protocol, vin, supported.size)
-                    )
+                currentDevice = device
+                history.clear()
+                lastMilCount = runCatching { e.readMilStatus()?.second }.getOrNull()
+                if (device != null) {
+                    prefs.edit().putString("lastDevice", device.encode()).apply()
+                    _state.update { it.copy(lastDevice = device) }
                 }
-                if (_state.value.tab == 0) startPolling()
+                _state.update {
+                    it.copy(connection = ConnState.Connected(label, e.version, e.protocol, vin, supported.size))
+                }
+                startPolling()
             } catch (ex: Exception) {
                 log("Échec : ${ex.message}")
-                runCatching { t?.close() }
                 _state.update { it.copy(connection = ConnState.Failed(ex.message ?: ex.javaClass.simpleName)) }
             }
         }
     }
 
     fun disconnect(message: String? = null) {
+        userDisconnected = message == null
         pollJob?.cancel()
         connectJob?.cancel()
+        stopRecording()
         runCatching { transport?.close() }
         transport = null
         elm = null
@@ -233,12 +326,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun selectTab(tab: Int) {
-        _state.update { it.copy(tab = tab) }
-        if (tab == 0 && elm != null && ecuJob?.isActive != true) startPolling() else pollJob?.cancel()
+    /** Connexion perdue pendant la lecture : jusqu'à 3 tentatives avant d'abandonner. */
+    private suspend fun reconnectAfterLoss(reason: String) {
+        val device = currentDevice
+        val vehicle = _state.value.vehicle
+        runCatching { transport?.close() }
+        elm = null
+        for (attempt in 1..3) {
+            if (userDisconnected) return
+            log("Connexion perdue ($reason) – tentative $attempt/3…")
+            _state.update { it.copy(connection = ConnState.Connecting("${device?.name ?: "Simulateur"} (reprise $attempt/3)")) }
+            delay(3000L * attempt)
+            try {
+                val (t, e) = openSession(device, vehicle)
+                transport = t
+                elm = e
+                _state.update { s ->
+                    s.copy(
+                        connection = ConnState.Connected(
+                            device?.name ?: "Simulateur", e.version, e.protocol,
+                            (s.connection as? ConnState.Connected)?.vin, supported.size,
+                        )
+                    )
+                }
+                log("Reconnecté")
+                startPolling()
+                return
+            } catch (ex: Exception) {
+                log("Échec : ${ex.message}")
+            }
+        }
+        disconnect("Connexion perdue : $reason")
     }
 
-    // ---- Tableau de bord --------------------------------------------------
+    fun selectTab(tab: Int) = _state.update { it.copy(tab = tab) }
+
+    // ---- Lecture continue des capteurs ------------------------------------
 
     private fun startPolling() {
         if (pollJob?.isActive == true) return
@@ -248,6 +371,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val values = mutableMapOf<Int, Double>()
         pollJob = viewModelScope.launch(Dispatchers.IO) {
             var cycle = 0
+            var voltage: Double? = null
             try {
                 while (isActive) {
                     val batch = if (cycle % 5 == 0) fast + slow else fast
@@ -256,27 +380,57 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         e.queryPid(def.pid)?.let { values[def.pid] = def.decode(it) }
                     }
                     if (cycle % 5 == 0) {
-                        e.readVoltage()?.let { v ->
-                            _state.update { it.copy(batteryVoltage = "%.1f V".format(Locale.FRANCE, v)) }
-                        }
+                        voltage = e.readVoltage()
+                        voltage?.let { v -> _state.update { it.copy(batteryVoltage = "%.1f V".format(Locale.FRANCE, v)) } }
                     }
-                    _state.update { it.copy(gauges = buildGauges(values)) }
+                    if (cycle % 30 == 15) checkNewDtc(e)
+                    val (gauges, raw) = buildGauges(values, voltage)
+                    checkAlerts(values, voltage)
+                    if (recorder.isRecording) {
+                        recorder.write(raw)
+                        _state.update { it.copy(recordedRows = recorder.rows) }
+                    }
+                    _state.update { it.copy(gauges = gauges) }
                     cycle++
                 }
             } catch (ex: Exception) {
-                if (isActive) disconnect("Connexion perdue : ${ex.message}")
+                // Hors de pollJob : sinon startPolling() verrait l'ancien job encore actif.
+                if (isActive) viewModelScope.launch(Dispatchers.IO) { reconnectAfterLoss(ex.message ?: "erreur") }
             }
+        }
+    }
+
+    /** Suspend la lecture continue le temps d'une opération longue (scan, effacement...). */
+    private suspend fun <T> withPollingPaused(block: suspend () -> T): T {
+        pollJob?.cancelAndJoin()
+        try {
+            return block()
+        } finally {
+            if (elm != null) startPolling()
         }
     }
 
     private fun fmt(v: Double, decimals: Int) = "%.${decimals}f".format(Locale.FRANCE, v)
 
-    private fun buildGauges(v: Map<Int, Double>): List<Gauge> {
+    private fun remember(label: String, value: Double): List<Float> {
+        val q = history.getOrPut(label) { ArrayDeque() }
+        q.addLast(value.toFloat())
+        while (q.size > 90) q.removeFirst()
+        return q.toList()
+    }
+
+    /** Construit les cartes du tableau de bord et les valeurs brutes (pour l'enregistrement). */
+    private fun buildGauges(v: Map<Int, Double>, voltage: Double?): Pair<List<Gauge>, Map<String, Double>> {
         val out = mutableListOf<Gauge>()
-        fun add(pid: Int) {
+        val raw = linkedMapOf<String, Double>()
+        fun put(label: String, value: Double, decimals: Int, unit: String, warning: Boolean = false) {
+            raw["$label ($unit)"] = value
+            out += Gauge(label, fmt(value, decimals), unit, remember(label, value), warning)
+        }
+        fun add(pid: Int, warnAbove: Double? = null) {
             val def = Pids.byPid[pid] ?: return
             val value = v[pid] ?: return
-            out += Gauge(def.label, fmt(value, def.decimals), def.unit)
+            put(def.label, value, def.decimals, def.unit, warnAbove != null && value >= warnAbove)
         }
         val vehicle = _state.value.vehicle
         if (vehicle.isHybrid) {
@@ -290,40 +444,98 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val map = v[Pids.MAP]
         if (map != null) {
             if (vehicle.hasTurbo) {
-                // Pression turbo relative = pression d'admission – pression atmosphérique
                 val baro = v[Pids.BARO] ?: 101.3
-                out += Gauge("Pression turbo", fmt((map - baro) / 100, 2), "bar")
+                put("Pression turbo", (map - baro) / 100, 2, "bar")
             } else {
                 add(Pids.MAP)
             }
         }
 
         // Consommation instantanée estimée depuis le débit d'air (essence : AFR 14,7, 745 g/L)
-        val maf = v[Pids.MAF]
-        if (maf != null) {
+        v[Pids.MAF]?.let { maf ->
             val litresPerHour = maf * 3600 / (14.7 * 745)
             val speed = v[Pids.SPEED] ?: 0.0
-            out += if (speed > 3) Gauge("Conso. instantanée", fmt(litresPerHour * 100 / speed, 1), "L/100")
-            else Gauge("Conso. à l'arrêt", fmt(litresPerHour, 2), "L/h")
+            if (speed > 3) put("Conso. instantanée", litresPerHour * 100 / speed, 1, "L/100")
+            else put("Conso. à l'arrêt", litresPerHour, 2, "L/h")
         }
 
-        listOf(
-            Pids.LOAD, Pids.THROTTLE, Pids.COOLANT, Pids.OIL_TEMP, Pids.IAT, Pids.AMBIENT,
-            Pids.TIMING, Pids.MAF, Pids.STFT, Pids.LTFT, Pids.FUEL_LEVEL, Pids.ECU_VOLTAGE,
-        ).forEach(::add)
-        return out
+        add(Pids.LOAD)
+        add(Pids.THROTTLE)
+        add(Pids.COOLANT, warnAbove = COOLANT_ALERT)
+        add(Pids.OIL_TEMP, warnAbove = OIL_ALERT)
+        listOf(Pids.IAT, Pids.AMBIENT, Pids.TIMING, Pids.MAF, Pids.STFT, Pids.LTFT, Pids.FUEL_LEVEL, Pids.ECU_VOLTAGE)
+            .forEach { add(it) }
+        voltage?.let { put("Batterie", it, 1, "V", it < BATTERY_ALERT) }
+        return out to raw
     }
 
-    // ---- Codes défaut -----------------------------------------------------
+    // ---- Alertes ------------------------------------------------------------
+
+    private fun raise(key: String, title: String, text: String) {
+        if (alerts.notify(key, title, text)) {
+            log("ALERTE : $title – $text")
+            _state.update { it.copy(alert = "$title : $text") }
+        }
+    }
+
+    private fun checkAlerts(v: Map<Int, Double>, voltage: Double?) {
+        v[Pids.COOLANT]?.let {
+            if (it >= COOLANT_ALERT) raise("coolant", "Surchauffe moteur", "Liquide de refroidissement à ${it.toInt()} °C")
+        }
+        v[Pids.OIL_TEMP]?.let {
+            if (it >= OIL_ALERT) raise("oil", "Huile très chaude", "Température d'huile à ${it.toInt()} °C")
+        }
+        voltage?.let {
+            if (it < BATTERY_ALERT) raise("battery", "Batterie faible", "Tension à ${fmt(it, 1)} V")
+        }
+    }
+
+    private fun checkNewDtc(e: Elm327) {
+        val count = runCatching { e.readMilStatus()?.second }.getOrNull() ?: return
+        val before = lastMilCount
+        lastMilCount = count
+        if (before != null && count > before) {
+            val codes = runCatching { e.readDtcs(DtcKind.STORED).joinToString { it.code } }.getOrDefault("")
+            raise("dtc", "Nouveau code défaut", codes.ifEmpty { "$count code(s) mémorisé(s)" } + " – voir l'onglet Codes")
+        }
+    }
+
+    // ---- Enregistrement de trajet ----------------------------------------
+
+    fun toggleRecording() {
+        if (recorder.isRecording) stopRecording() else {
+            recorder.start(_state.value.vehicle.label)
+            log("Enregistrement démarré : ${recorder.file?.name}")
+            _state.update { it.copy(recording = true, recordedRows = 0) }
+        }
+    }
+
+    private fun stopRecording() {
+        val f = recorder.stop() ?: return
+        log("Enregistrement terminé : ${f.name} (${recorder.rows} lignes)")
+        _state.update { it.copy(recording = false, sharedFile = f) }
+    }
+
+    fun consumeSharedFile() = _state.update { it.copy(sharedFile = null) }
+
+    // ---- Codes défaut moteur ----------------------------------------------
 
     fun readCodes() {
         val e = elm ?: return
         _state.update { it.copy(dtcBusy = true, dtcMessage = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val mil = runCatching { e.readMilStatus() }.getOrNull()
-                val codes = DtcKind.entries.flatMap { kind -> runCatching { e.readDtcs(kind) }.getOrDefault(emptyList()) }
-                val report = DtcReport(mil?.first, mil?.second, codes, SimpleDateFormat("HH:mm", Locale.FRANCE).format(Date()))
+                val report = withPollingPaused {
+                    val mil = runCatching { e.readMilStatus() }.getOrNull()
+                    val codes = DtcKind.entries.flatMap { kind -> runCatching { e.readDtcs(kind) }.getOrDefault(emptyList()) }
+                    val monitors = runCatching { e.readMonitors() }.getOrNull()
+                    val freeze = runCatching { e.readFreezeFrame(supported) }.getOrNull()
+                    lastMilCount = mil?.second
+                    DtcReport(
+                        mil?.first, mil?.second, codes,
+                        SimpleDateFormat("HH:mm", Locale.FRANCE).format(Date()), monitors, freeze,
+                    )
+                }
                 _state.update { it.copy(dtcBusy = false, dtcReport = report) }
             } catch (ex: Exception) {
                 _state.update { it.copy(dtcBusy = false, dtcMessage = "Lecture impossible : ${ex.message}") }
@@ -335,7 +547,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val e = elm ?: return
         _state.update { it.copy(dtcBusy = true, dtcMessage = null) }
         viewModelScope.launch(Dispatchers.IO) {
-            val ok = runCatching { e.clearDtcs() }.getOrDefault(false)
+            val ok = withPollingPaused { runCatching { e.clearDtcs() }.getOrDefault(false) }
             _state.update {
                 it.copy(
                     dtcMessage = if (ok) "Codes effacés. Relecture…"
@@ -349,34 +561,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Calculateurs constructeur ---------------------------------------
 
-    private var ecuJob: Job? = null
-
     fun scanEcus() {
         val e = elm ?: return
         if (ecuJob?.isActive == true) return
         val list = Ecus.forVehicle(_state.value.vehicle)
         _state.update { it.copy(ecuScanning = true, ecuResults = emptyList(), ecuMessage = null) }
         ecuJob = viewModelScope.launch(Dispatchers.IO) {
-            pollJob?.cancelAndJoin()
             val results = mutableListOf<EcuResult>()
-            try {
-                list.forEachIndexed { i, ecu ->
-                    _state.update { it.copy(ecuProgress = "${ecu.name} (${i + 1}/${list.size})…") }
-                    val r = runCatching { e.scanEcu(ecu) }.getOrElse { EcuResult(ecu, false, note = it.message) }
-                    results += r
-                    _state.update { it.copy(ecuResults = results.toList()) }
+            withPollingPaused {
+                try {
+                    list.forEachIndexed { i, ecu ->
+                        _state.update { it.copy(ecuProgress = "${ecu.name} (${i + 1}/${list.size})…") }
+                        val r = runCatching { e.scanEcu(ecu) }.getOrElse { EcuResult(ecu, false, note = it.message) }
+                        results += r
+                        _state.update { it.copy(ecuResults = results.toList()) }
+                    }
+                } finally {
+                    runCatching { e.resetToBroadcast() }
                 }
-            } finally {
-                runCatching { e.resetToBroadcast() }
-                val present = results.count { it.present }
-                val codes = results.sumOf { it.dtcs.size }
-                _state.update {
-                    it.copy(
-                        ecuScanning = false, ecuProgress = null,
-                        ecuMessage = "$present calculateur(s) trouvé(s), $codes code(s) défaut.",
-                    )
-                }
-                if (_state.value.tab == 0) startPolling()
+            }
+            val present = results.count { it.present }
+            val codes = results.sumOf { it.dtcs.size }
+            _state.update {
+                it.copy(
+                    ecuScanning = false, ecuProgress = null,
+                    ecuMessage = "$present calculateur(s) trouvé(s), $codes code(s) défaut.",
+                )
             }
         }
     }
@@ -386,11 +596,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val protocol = result.protocol ?: return
         _state.update { it.copy(ecuScanning = true, ecuProgress = "Effacement ${result.ecu.name}…") }
         viewModelScope.launch(Dispatchers.IO) {
-            pollJob?.cancelAndJoin()
-            val error = runCatching { e.clearEcu(result.ecu, protocol) }.getOrElse { it.message }
-            delay(800)
-            val fresh = runCatching { e.scanEcu(result.ecu) }.getOrNull()
-            runCatching { e.resetToBroadcast() }
+            val (error, fresh) = withPollingPaused {
+                val err = runCatching { e.clearEcu(result.ecu, protocol) }.getOrElse { it.message }
+                delay(800)
+                val f = runCatching { e.scanEcu(result.ecu) }.getOrNull()
+                runCatching { e.resetToBroadcast() }
+                err to f
+            }
             _state.update { s ->
                 s.copy(
                     ecuScanning = false, ecuProgress = null,
@@ -406,6 +618,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         pollJob?.cancel()
+        recorder.stop()
         runCatching { transport?.close() }
+    }
+
+    companion object {
+        const val COOLANT_ALERT = 110.0
+        const val OIL_ALERT = 135.0
+        const val BATTERY_ALERT = 11.8
     }
 }

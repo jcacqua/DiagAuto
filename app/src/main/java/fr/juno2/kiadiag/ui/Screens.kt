@@ -1,5 +1,6 @@
 package fr.juno2.kiadiag.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,6 +53,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -64,6 +66,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.core.content.FileProvider
+import android.content.Intent
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -134,18 +142,56 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
             }
         },
     ) { padding ->
-        Box(Modifier.padding(padding).fillMaxSize()) {
+        ShareFileEffect(state.sharedFile, vm::consumeSharedFile)
+        Column(Modifier.padding(padding).fillMaxSize()) {
+            state.alert?.let { msg ->
+                Card(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).clickable { vm.dismissAlert() },
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                ) {
+                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer)
+                        Spacer(Modifier.width(8.dp))
+                        Text(msg, Modifier.weight(1f), color = MaterialTheme.colorScheme.onErrorContainer)
+                        Icon(Icons.Default.Close, "Fermer", tint = MaterialTheme.colorScheme.onErrorContainer)
+                    }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             if (connected == null) {
                 ConnectScreen(state, vm, onScanRequested)
             } else {
                 when (state.tab) {
-                    0 -> DashboardScreen(state, connected)
+                    0 -> DashboardScreen(state, connected, vm::toggleRecording)
                     1 -> DtcScreen(state, vm)
                     2 -> EcuScreen(state, vm)
                     else -> LogScreen(state.log, vm::clearLog)
                 }
             }
+            }
         }
+    }
+}
+
+/** Ouvre le menu de partage Android pour un fichier produit par l'appli (CSV, PDF...). */
+@Composable
+fun ShareFileEffect(file: java.io.File?, onDone: () -> Unit) {
+    val context = LocalContext.current
+    LaunchedEffect(file) {
+        val f = file ?: return@LaunchedEffect
+        val uri = FileProvider.getUriForFile(context, context.packageName + ".fichiers", f)
+        val mime = when (f.extension.lowercase()) {
+            "csv" -> "text/csv"
+            "pdf" -> "application/pdf"
+            else -> "*/*"
+        }
+        val send = Intent(Intent.ACTION_SEND)
+            .setType(mime)
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .putExtra(Intent.EXTRA_SUBJECT, f.name)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching { context.startActivity(Intent.createChooser(send, f.name)) }
+        onDone()
     }
 }
 
@@ -180,6 +226,20 @@ private fun ConnectScreen(state: UiState, vm: MainViewModel, onScanRequested: ()
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item { VehiclePicker(state.vehicle, enabled = !connecting, onSelect = vm::selectVehicle) }
+        state.lastDevice?.let { last ->
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Dernier adaptateur : ${last.name}", fontWeight = FontWeight.SemiBold)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Connexion auto au démarrage", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            Switch(checked = state.autoConnect, onCheckedChange = vm::setAutoConnect)
+                        }
+                        Button(onClick = { vm.connect(last) }, enabled = !connecting) { Text("Se connecter") }
+                    }
+                }
+            }
+        }
         item {
             Text(
                 "Branche l'adaptateur sur la prise OBD (sous le volant, côté gauche), mets le contact, " +
@@ -263,7 +323,7 @@ private fun KeepScreenOn() {
 }
 
 @Composable
-private fun DashboardScreen(state: UiState, c: ConnState.Connected) {
+private fun DashboardScreen(state: UiState, c: ConnState.Connected, onToggleRecording: () -> Unit) {
     KeepScreenOn()
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 160.dp),
@@ -278,6 +338,20 @@ private fun DashboardScreen(state: UiState, c: ConnState.Connected) {
                     InfoLine("Protocole", c.protocol.ifEmpty { "?" })
                     InfoLine("Adaptateur", c.adapterVersion)
                     InfoLine("Batterie (prise OBD)", state.batteryVoltage ?: "…")
+                }
+            }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (state.recording) {
+                    Button(
+                        onClick = onToggleRecording,
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    ) { Text("■ Arrêter et partager") }
+                    Spacer(Modifier.width(12.dp))
+                    Text("${state.recordedRows} mesures", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    OutlinedButton(onClick = onToggleRecording) { Text("● Enregistrer le trajet (CSV)") }
                 }
             }
         }
@@ -314,7 +388,9 @@ private fun InfoLine(label: String, value: String) {
 
 @Composable
 private fun GaugeCard(g: Gauge) {
-    Card(Modifier.fillMaxWidth()) {
+    val colors = if (g.warning) CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+    else CardDefaults.cardColors()
+    Card(Modifier.fillMaxWidth(), colors = colors) {
         Column(Modifier.padding(14.dp)) {
             Text(g.label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             Spacer(Modifier.height(4.dp))
@@ -323,7 +399,29 @@ private fun GaugeCard(g: Gauge) {
                 Spacer(Modifier.width(4.dp))
                 Text(g.unit, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 5.dp))
             }
+            if (g.history.size >= 2) {
+                Spacer(Modifier.height(6.dp))
+                Sparkline(g.history, Modifier.fillMaxWidth().height(34.dp))
+            }
         }
+    }
+}
+
+/** Petite courbe des dernières valeurs (environ une à deux minutes). */
+@Composable
+private fun Sparkline(values: List<Float>, modifier: Modifier) {
+    val color = MaterialTheme.colorScheme.primary
+    Canvas(modifier) {
+        val min = values.min()
+        val max = values.max()
+        val range = (max - min).takeIf { it > 1e-6f } ?: 1f
+        val stepX = size.width / (values.size - 1)
+        val path = Path()
+        values.forEachIndexed { i, v ->
+            val p = Offset(i * stepX, size.height - (v - min) / range * size.height)
+            if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+        }
+        drawPath(path, color, style = Stroke(width = 2.dp.toPx()))
     }
 }
 
@@ -384,6 +482,8 @@ private fun DtcScreen(state: UiState, vm: MainViewModel) {
                 }
             }
             items(report.codes, key = { it.kind.name + it.code }) { DtcCard(it) }
+            report.freeze?.let { ff -> item { FreezeFrameCard(ff) } }
+            report.monitors?.let { m -> item { MonitorsCard(m) } }
             item {
                 Text(
                     "Ici : codes OBD standard du calculateur moteur. " +
@@ -413,6 +513,49 @@ private fun DtcScreen(state: UiState, vm: MainViewModel) {
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Annuler") } },
         )
+    }
+}
+
+@Composable
+private fun FreezeFrameCard(ff: fr.juno2.kiadiag.obd.Elm327.FreezeFrame) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text("Freeze frame" + (ff.dtc?.let { " · $it" } ?: ""), fontWeight = FontWeight.SemiBold)
+            Text(
+                "Valeurs enregistrées par le calculateur au moment où le défaut est apparu.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            ff.values.forEach { (def, v) ->
+                Row {
+                    Text(def.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text("%.${def.decimals}f %s".format(java.util.Locale.FRANCE, v, def.unit), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MonitorsCard(monitors: List<fr.juno2.kiadiag.obd.ObdParser.Monitor>) {
+    val incomplete = monitors.count { !it.complete }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text("Tests antipollution (contrôle technique)", fontWeight = FontWeight.SemiBold)
+            Text(
+                if (incomplete == 0) "Tous les tests sont terminés : prêt pour le contrôle."
+                else "$incomplete test(s) pas encore terminé(s) : roule encore (ville + route) avant le contrôle.",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (incomplete == 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+            )
+            Spacer(Modifier.height(6.dp))
+            monitors.forEach { m ->
+                Row {
+                    Text(m.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text(if (m.complete) "✓ terminé" else "… en cours", color = if (m.complete) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                }
+            }
+        }
     }
 }
 

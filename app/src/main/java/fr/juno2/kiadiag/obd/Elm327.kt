@@ -117,6 +117,22 @@ class Elm327(
 
     fun readMilStatus(): Pair<Boolean, Int>? = ObdParser.parseMilStatus(execute("0101", 3000))
 
+    fun readMonitors(): List<ObdParser.Monitor>? = ObdParser.parseMonitors(execute("0101", 3000))
+
+    data class FreezeFrame(val dtc: String?, val values: List<Pair<PidDef, Double>>)
+
+    /** Valeurs moteur figées au moment du défaut (mode 02, trame 0). Null si aucun freeze frame. */
+    fun readFreezeFrame(supported: Set<Int>): FreezeFrame? = synchronized(lock) {
+        val dtc = ObdParser.parseFreezeDtc(execute("020200", 3000))
+        val values = mutableListOf<Pair<PidDef, Double>>()
+        for (def in Pids.all) {
+            if (def.pid !in supported) continue
+            val d = ObdParser.freezeData(execute("02%02X00".format(def.pid), 2000), def.pid) ?: continue
+            values += def to def.decode(d)
+        }
+        if (dtc == null && values.isEmpty()) null else FreezeFrame(dtc, values)
+    }
+
     fun readDtcs(kind: DtcKind): List<Dtc> {
         val r = execute("%02X".format(kind.mode), 6000)
         return ObdParser.parseDtcs(r, kind.mode).map { Dtc(it, kind, DtcDescriptions.describe(it, brand)) }
