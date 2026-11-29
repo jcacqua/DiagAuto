@@ -401,7 +401,7 @@ private fun DashboardScreen(state: UiState, c: ConnState.Connected, onToggleReco
                     ArcGauge("Vitesse", spd?.value ?: "–", "km/h", spd?.raw, 0.0, 200.0, null, Modifier.weight(1f))
                     val t = byLabel[third]
                     if (state.vehicle.hasTurbo) {
-                        ArcGauge("Turbo", t?.value ?: "–", "bar", t?.raw, -1.0, 1.6, 1.4, Modifier.weight(1f))
+                        ArcGauge("Turbo", t?.value ?: "–", "bar", t?.raw, -1.0, 1.8, 1.5, Modifier.weight(1f))
                     } else {
                         ArcGauge("Moteur", t?.value ?: "–", "°C", t?.raw, 40.0, 130.0, 110.0, Modifier.weight(1f))
                     }
@@ -496,26 +496,56 @@ private fun GaugeCard(g: Gauge) {
                 Spacer(Modifier.width(4.dp))
                 Text(g.unit, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 5.dp))
             }
+            val th = thresholdsFor(g.label)
             if (g.history.size >= 2) {
                 Spacer(Modifier.height(6.dp))
-                Sparkline(g.history, Modifier.fillMaxWidth().height(28.dp), level.color())
+                Sparkline(g.history, Modifier.fillMaxWidth().height(36.dp), level.color(), th)
+            }
+            th?.let { t ->
+                val summary = t.summary(g.unit)
+                if (summary.isNotBlank()) {
+                    Text(summary, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                t.normal?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f))
+                }
             }
         }
     }
 }
 
-/** Petite courbe des dernières valeurs (environ une à deux minutes). */
+/**
+ * Petite courbe des dernières valeurs (une à deux minutes), avec les seuils
+ * d'attention (orange) et critiques (rouge) en pointillés.
+ */
 @Composable
-private fun Sparkline(values: List<Float>, modifier: Modifier, levelColor: androidx.compose.ui.graphics.Color? = null) {
+private fun Sparkline(
+    values: List<Float>,
+    modifier: Modifier,
+    levelColor: androidx.compose.ui.graphics.Color? = null,
+    thresholds: Thresholds? = null,
+) {
     val color = levelColor ?: MaterialTheme.colorScheme.primary
+    val lines = thresholds?.lines().orEmpty()
     Canvas(modifier) {
-        val min = values.min()
-        val max = values.max()
-        val range = (max - min).takeIf { it > 1e-6f } ?: 1f
+        // L'échelle inclut les seuils pour qu'ils soient toujours visibles.
+        val all = values.map { it.toDouble() } + lines.map { it.first }
+        val min = all.min()
+        val max = all.max()
+        val range = (max - min).takeIf { it > 1e-6 } ?: 1.0
+        fun y(v: Double) = (size.height - (v - min) / range * size.height).toFloat()
+        val dash = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
+        lines.forEach { (v, lvl) ->
+            drawLine(
+                (lvl.color() ?: color).copy(alpha = 0.8f),
+                Offset(0f, y(v)), Offset(size.width, y(v)),
+                strokeWidth = 1.dp.toPx(), pathEffect = dash,
+            )
+        }
         val stepX = size.width / (values.size - 1)
         val path = Path()
         values.forEachIndexed { i, v ->
-            val p = Offset(i * stepX, size.height - (v - min) / range * size.height)
+            val p = Offset(i * stepX, y(v.toDouble()))
             if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
         }
         drawPath(path, color, style = Stroke(width = 2.dp.toPx()))

@@ -472,8 +472,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun buildGauges(v: Map<Int, Double>, voltage: Double?): Pair<List<Gauge>, Map<String, Double>> {
         val out = mutableListOf<Gauge>()
         val raw = linkedMapOf<String, Double>()
-        fun put(label: String, value: Double, decimals: Int, unit: String, warning: Boolean = false) {
+        fun put(label: String, value: Double, decimals: Int, unit: String, forceWarning: Boolean = false) {
             raw["$label ($unit)"] = value
+            val warning = forceWarning || thresholdsFor(label)?.level(value) == Level.ALERT
             out += Gauge(label, fmt(value, decimals), unit, remember(label, value), warning, value)
         }
         fun add(pid: Int, warnAbove: Double? = null) {
@@ -536,6 +537,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         voltage?.let {
             if (it < BATTERY_ALERT) raise("battery", "Batterie faible", "Tension à ${fmt(it, 1)} V")
+            if (it >= OVERVOLTAGE_ALERT) raise("overvoltage", "Surtension", "Tension à ${fmt(it, 1)} V : régulateur d'alternateur ?")
         }
     }
 
@@ -883,5 +885,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val COOLANT_ALERT = 110.0
         const val OIL_ALERT = 135.0
         const val BATTERY_ALERT = 11.8
+        const val OVERVOLTAGE_ALERT = 15.3
     }
 }

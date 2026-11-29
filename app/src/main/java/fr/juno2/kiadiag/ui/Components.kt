@@ -78,36 +78,82 @@ fun Level.color(): Color? = when (this) {
     Level.NONE -> null
 }
 
-/** Seuils indicatifs pour colorer les valeurs du tableau de bord. */
+/**
+ * Seuils d'une valeur : orange (attention) et rouge (critique), vers le haut et/ou vers le bas.
+ * [normal] : plage normale affichée sous la courbe. [indicative] : seuil estimé, à confirmer.
+ */
+data class Thresholds(
+    val warnHigh: Double? = null,
+    val alertHigh: Double? = null,
+    val warnLow: Double? = null,
+    val alertLow: Double? = null,
+    val normal: String? = null,
+    val indicative: Boolean = false,
+) {
+    fun level(v: Double): Level = when {
+        alertHigh != null && v >= alertHigh -> Level.ALERT
+        alertLow != null && v <= alertLow -> Level.ALERT
+        warnHigh != null && v >= warnHigh -> Level.WARN
+        warnLow != null && v <= warnLow -> Level.WARN
+        else -> Level.OK
+    }
+
+    /** Toutes les limites, pour les tracer sur la courbe. */
+    fun lines(): List<Pair<Double, Level>> = listOfNotNull(
+        warnHigh?.let { it to Level.WARN }, alertHigh?.let { it to Level.ALERT },
+        warnLow?.let { it to Level.WARN }, alertLow?.let { it to Level.ALERT },
+    )
+}
+
+private fun n(v: Double): String =
+    if (v == Math.floor(v)) v.toLong().toString() else String.format(java.util.Locale.FRANCE, "%.1f", v)
+
+/** Texte court des seuils, ex. « Attention ≥ 103 · Critique ≥ 110 °C ». */
+fun Thresholds.summary(unit: String): String {
+    val parts = mutableListOf<String>()
+    val warn = listOfNotNull(warnLow?.let { "≤ ${n(it)}" }, warnHigh?.let { "≥ ${n(it)}" })
+    val alert = listOfNotNull(alertLow?.let { "≤ ${n(it)}" }, alertHigh?.let { "≥ ${n(it)}" })
+    if (warn.isNotEmpty()) parts += "Attention " + warn.joinToString(" ou ")
+    if (alert.isNotEmpty()) parts += "Critique " + alert.joinToString(" ou ")
+    return parts.joinToString(" · ") + (if (parts.isNotEmpty()) " $unit" else "") + if (indicative) " (indicatif)" else ""
+}
+
+/** Seuils par valeur (moteur essence ; valeurs usuelles, à adapter si besoin). */
+fun thresholdsFor(label: String, vehicle: Vehicle? = null): Thresholds? = when (label) {
+    "Temp. liquide" -> Thresholds(warnHigh = 103.0, alertHigh = 110.0, normal = "Normal : 85–100 °C moteur chaud")
+    "Temp. huile" -> Thresholds(warnHigh = 120.0, alertHigh = 135.0, normal = "Normal : 90–115 °C moteur chaud")
+    "Temp. admission" -> Thresholds(warnHigh = 60.0, alertHigh = 75.0, normal = "Normal : température extérieure + 5 à 30 °C")
+    "Temp. extérieure" -> Thresholds(warnLow = 3.0, normal = "Risque de verglas sous 3 °C")
+    "Batterie", "Tension calculateur" -> Thresholds(
+        warnLow = 12.2, alertLow = 11.8, warnHigh = 14.9, alertHigh = 15.3,
+        normal = "Normal : 12,4–12,8 V moteur arrêté · 13,5–14,8 V en marche",
+    )
+    "Pression turbo" -> Thresholds(
+        warnHigh = 1.3, alertHigh = 1.5, indicative = true,
+        normal = "Normal : ≈ 0 au ralenti, jusqu'à ~1,2 bar en pleine charge",
+    )
+    "Régime" -> Thresholds(warnHigh = 5500.0, alertHigh = 6000.0, normal = "Ralenti : 650–900 tr/min moteur chaud")
+    "Correction court terme" -> Thresholds(
+        warnHigh = 10.0, alertHigh = 20.0, warnLow = -10.0, alertLow = -20.0,
+        normal = "Normal : entre −10 et +10 % (oscille en permanence)",
+    )
+    "Correction long terme" -> Thresholds(
+        warnHigh = 10.0, alertHigh = 20.0, warnLow = -10.0, alertLow = -20.0,
+        normal = "Normal : entre −10 et +10 % · positif = mélange pauvre",
+    )
+    "Carburant" -> Thresholds(warnLow = 20.0, alertLow = 10.0)
+    "Charge moteur" -> Thresholds(normal = "Ralenti : 15–35 %")
+    "Avance allumage" -> Thresholds(warnLow = -5.0, normal = "Négative en charge = le moteur retarde (cliquetis ?)", indicative = true)
+    else -> null
+}
+
+/** Couleur d'état d'une valeur selon ses seuils. */
 fun levelFor(label: String, v: Double?): Level {
     v ?: return Level.NONE
-    return when (label) {
-        "Temp. liquide" -> when {
-            v >= 110 -> Level.ALERT
-            v >= 103 -> Level.WARN
-            v >= 75 -> Level.OK
-            else -> Level.NONE // moteur encore froid
-        }
-        "Temp. huile" -> when {
-            v >= 135 -> Level.ALERT
-            v >= 120 -> Level.WARN
-            v >= 70 -> Level.OK
-            else -> Level.NONE
-        }
-        "Batterie" -> when {
-            v < 11.8 -> Level.ALERT
-            v < 12.2 -> Level.WARN
-            v > 15.0 -> Level.ALERT
-            else -> Level.OK
-        }
-        "Correction long terme", "Correction court terme" -> when {
-            kotlin.math.abs(v) >= 20 -> Level.ALERT
-            kotlin.math.abs(v) >= 10 -> Level.WARN
-            else -> Level.OK
-        }
-        "Carburant" -> if (v < 10) Level.ALERT else if (v < 20) Level.WARN else Level.NONE
-        else -> Level.NONE
-    }
+    val t = thresholdsFor(label) ?: return Level.NONE
+    if (t.lines().isEmpty()) return Level.NONE
+    // Moteur encore froid : pas d'alerte « basse » sur les températures.
+    return t.level(v)
 }
 
 @Composable
