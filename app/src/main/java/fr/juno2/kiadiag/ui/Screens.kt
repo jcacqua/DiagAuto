@@ -163,6 +163,30 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
                     }
                 }
             }
+            state.info?.let { msg ->
+                Card(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).clickable { vm.dismissInfo() },
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)),
+                ) {
+                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text(msg, Modifier.weight(1f))
+                        Icon(Icons.Default.Close, "Fermer")
+                    }
+                }
+            }
+            state.chrono?.let { c ->
+                ChronoDialog(c, onRestart = { vm.startChrono(c.mode) }, onClose = vm::closeChrono)
+            }
+            state.tripSummary?.let { t ->
+                TripSummaryDialog(
+                    t,
+                    onShare = { vm.shareFile(t.file); vm.dismissTripSummary() },
+                    onView = { vm.openTripViewer(t.file) },
+                    onClose = vm::dismissTripSummary,
+                )
+            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
             if (connected == null) {
                 var showHistory by remember { mutableStateOf(false) }
@@ -180,7 +204,7 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
                 }
             } else {
                 when (state.tab) {
-                    0 -> DashboardScreen(state, connected, vm::toggleRecording)
+                    0 -> DashboardScreen(state, connected, vm::toggleRecording, vm::startChrono)
                     1 -> DtcScreen(state, vm)
                     2 -> EcuScreen(state, vm)
                     else -> MoreScreen(state, vm)
@@ -378,7 +402,12 @@ private val dashSections = listOf(
 )
 
 @Composable
-private fun DashboardScreen(state: UiState, c: ConnState.Connected, onToggleRecording: () -> Unit) {
+private fun DashboardScreen(
+    state: UiState,
+    c: ConnState.Connected,
+    onToggleRecording: () -> Unit,
+    onChrono: (fr.juno2.kiadiag.obd.Chrono.Mode) -> Unit,
+) {
     KeepScreenOn()
     val byLabel = state.gauges.associateBy { it.label }
     // Trois grands cadrans : régime, vitesse, puis turbo (Kia) ou température moteur.
@@ -416,8 +445,15 @@ private fun DashboardScreen(state: UiState, c: ConnState.Connected, onToggleReco
                         colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = StatusAlert),
                     ) { Text("■ Arrêter · ${state.recordedRows}") }
                 } else {
-                    OutlinedButton(onClick = onToggleRecording) { Text("● Enregistrer") }
+                    OutlinedButton(onClick = onToggleRecording) { Text("● Trajet") }
                 }
+                OutlinedButton(onClick = { onChrono(fr.juno2.kiadiag.obd.Chrono.Mode.ZERO_100) }) { Text("⏱ 0–100") }
+                OutlinedButton(onClick = { onChrono(fr.juno2.kiadiag.obd.Chrono.Mode.R80_120) }) { Text("80–120") }
+            }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) { BatteryCard(state) }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row {
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = { showInfo = !showInfo }) { Text(if (showInfo) "Masquer infos" else "Infos véhicule") }
             }
@@ -967,15 +1003,24 @@ private fun ExplorerScreen(ex: ExplorerState, vm: MainViewModel) {
 private fun MoreScreen(state: UiState, vm: MainViewModel) {
     var section by remember { mutableStateOf(0) }
     LaunchedEffect(Unit) { vm.refreshHistory() }
+    state.viewTrip?.let { f ->
+        TripViewer(f, onBack = vm::closeTripViewer)
+        return
+    }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = section == 0, onClick = { section = 0 }, label = { Text("Historique") })
-            FilterChip(selected = section == 1, onClick = { section = 1 }, label = { Text("Trajets") })
-            FilterChip(selected = section == 2, onClick = { section = 2 }, label = { Text("Journal") })
+        androidx.compose.foundation.lazy.LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item { FilterChip(selected = section == 0, onClick = { section = 0 }, label = { Text("Historique") }) }
+            item { FilterChip(selected = section == 1, onClick = { section = 1 }, label = { Text("Trajets") }) }
+            item { FilterChip(selected = section == 2, onClick = { section = 2 }, label = { Text("Batterie") }) }
+            item { FilterChip(selected = section == 3, onClick = { section = 3 }, label = { Text("Journal") }) }
         }
         when (section) {
-            0 -> HistoryList(state.history, vm::deleteHistory)
-            1 -> TripsList(state.trips, vm::shareFile, vm::deleteTrip)
+            0 -> HistoryList(state.history.filter { it.kind != "Test batterie" }, vm::deleteHistory)
+            1 -> TripsList(state.trips, vm::openTripViewer, vm::shareFile, vm::deleteTrip)
+            2 -> BatteryHistory(state.history.filter { it.kind == "Test batterie" }, vm::deleteHistory)
             else -> LogScreen(state.log, vm::clearLog)
         }
     }
@@ -1023,7 +1068,53 @@ private fun HistoryList(entries: List<HistEntry>, onDelete: (HistEntry) -> Unit)
 }
 
 @Composable
-private fun TripsList(trips: List<java.io.File>, onShare: (java.io.File) -> Unit, onDelete: (java.io.File) -> Unit) {
+private fun BatteryHistory(entries: List<HistEntry>, onDelete: (HistEntry) -> Unit) {
+    val fmt = remember { java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.FRANCE) }
+    if (entries.isEmpty()) {
+        Text(
+            "Aucune mesure. Chaque démarrage (clé ou Stop & Start) est mesuré automatiquement quand l'appli est connectée.",
+            Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium,
+        )
+        return
+    }
+    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Text(
+                "Repères (indicatifs) : creux au démarrage ≥ 10 V = bon, 9,6–10 V = moyen, < 9,6 V = faible. " +
+                    "Stop & Start : creux ≥ 10,5 V et repos ≥ 12,2 V attendus. Une tendance à la baisse sur plusieurs semaines " +
+                    "annonce une batterie en fin de vie.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        items(entries, key = { it.time }) { e ->
+            val line = e.notes.firstOrNull().orEmpty()
+            val color = when {
+                line.endsWith("faible") -> StatusAlert
+                line.endsWith("moyenne") -> StatusWarn
+                else -> StatusOk
+            }
+            Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(color)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(fmt.format(java.util.Date(e.time)), style = MaterialTheme.typography.labelMedium)
+                        Text(line, style = MaterialTheme.typography.bodySmall)
+                    }
+                    IconButton(onClick = { onDelete(e) }) { Icon(Icons.Default.Delete, "Supprimer") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TripsList(
+    trips: List<java.io.File>,
+    onOpen: (java.io.File) -> Unit,
+    onShare: (java.io.File) -> Unit,
+    onDelete: (java.io.File) -> Unit,
+) {
     if (trips.isEmpty()) {
         Text(
             "Aucun trajet enregistré. Lance « Enregistrer le trajet » depuis l'onglet Direct.",
@@ -1033,11 +1124,11 @@ private fun TripsList(trips: List<java.io.File>, onShare: (java.io.File) -> Unit
     }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items(trips, key = { it.name }) { f ->
-            Card(Modifier.fillMaxWidth()) {
+            Card(Modifier.fillMaxWidth().clickable { onOpen(f) }) {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(f.name, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                        Text("${f.length() / 1024} Ko", style = MaterialTheme.typography.bodySmall)
+                        Text("${f.length() / 1024} Ko · toucher pour voir les courbes", style = MaterialTheme.typography.bodySmall)
                     }
                     IconButton(onClick = { onShare(f) }) { Icon(Icons.Default.Share, "Partager") }
                     IconButton(onClick = { onDelete(f) }) { Icon(Icons.Default.Delete, "Supprimer") }

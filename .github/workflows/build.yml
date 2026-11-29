@@ -17,7 +17,9 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: chmod +x gradlew && ./gradlew assembleDebug
+      - name: Tests du moteur de diagnostic
+        run: chmod +x gradlew && ./gradlew testDebugUnitTest
+      - run: ./gradlew assembleDebug
       - name: Nommer l'APK
         run: |
           VERSION=$(grep versionName app/build.gradle.kts | sed -E 's/.*"(.*)".*/\1/')

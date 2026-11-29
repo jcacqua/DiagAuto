@@ -98,8 +98,47 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
     /** Hybride : le moteur thermique s'arrête environ un tiers du temps. */
     private fun engineOn() = !vehicle.isHybrid || sin(t() * 2 * PI / 20) > -0.5
 
-    private fun rpm() = if (!engineOn()) 0.0 else 800 + 3600 * throttle()
-    private fun speed() = min(130.0, rpm() / 40 + 20 * sin(t() / 30).let { it * it })
+    /**
+     * Scénario thermique (hors hybride) : moteur coupé les 6 premières secondes puis démarrage
+     * à la clé, et un arrêt Stop & Start de 8 s toutes les 60 s, pour tester la mesure batterie.
+     */
+    private enum class Phase { OFF, CRANK_KEY, STOP, CRANK_SS, RUN }
+
+    private fun phase(): Phase {
+        if (vehicle.isHybrid) return Phase.RUN
+        val t = t()
+        if (t < 6.0) return Phase.OFF
+        if (t < 6.8) return Phase.CRANK_KEY
+        val c = t % 60
+        return when {
+            c >= 40.0 && c < 48.0 -> Phase.STOP
+            c >= 48.0 && c < 48.4 -> Phase.CRANK_SS
+            else -> Phase.RUN
+        }
+    }
+
+    private fun rpm() = when (phase()) {
+        Phase.OFF, Phase.STOP -> 0.0
+        Phase.CRANK_KEY, Phase.CRANK_SS -> 250.0
+        Phase.RUN -> if (!engineOn()) 0.0 else 800 + 3600 * throttle()
+    }
+
+    private fun speed(): Double {
+        if (phase() != Phase.RUN) return 0.0
+        val c = t() % 60
+        // Ralentissement avant l'arrêt Stop & Start, puis départ arrêté (bon pour le chrono 0-100).
+        if (c in 36.0..40.0) return (40.0 - c) * 8
+        if (c in 48.4..60.0) return min(130.0, (c - 48.4) * 9.5)
+        return min(130.0, rpm() / 40 + 20 * sin(t() / 30).let { it * it })
+    }
+
+    private fun voltage(): Double = when (phase()) {
+        Phase.OFF -> 12.62
+        Phase.CRANK_KEY -> 9.9
+        Phase.STOP -> if (t() % 60 < 42.0) 12.9 else 12.35
+        Phase.CRANK_SS -> 10.7
+        Phase.RUN -> 14.0 + 0.2 * sin(t())
+    }
     private fun coolant() = min(90.0, 25 + t() * 1.5)
 
     private fun hex(vararg bytes: Int) = bytes.joinToString("") { "%02X".format(it and 0xFF) }
@@ -174,7 +213,7 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
                 cmd == "ATH1" -> { headersOn = true; "OK" }
                 cmd == "ATH0" -> { headersOn = false; "OK" }
                 cmd == "ATZ" || cmd == "ATI" -> "ELM327 v1.5"
-                cmd == "ATRV" -> "%.1fV".format(java.util.Locale.US, 14.0 + 0.2 * sin(t()))
+                cmd == "ATRV" -> "%.1fV".format(java.util.Locale.US, voltage())
                 cmd == "ATDP" -> "ISO 15765-4 (CAN 11/500)"
                 cmd == "ATDPN" -> "6"
                 else -> "OK"

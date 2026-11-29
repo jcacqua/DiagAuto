@@ -19,5 +19,21 @@ enum class Vehicle(
 
     companion object {
         fun fromName(name: String?): Vehicle = entries.firstOrNull { it.name == name } ?: KIA_XCEED
+
+        /**
+         * Reconnaît la marque à partir du VIN (3 premiers caractères = code constructeur).
+         * Kia : KNA/KNC/KND (Corée), U5Y/U6Y (Slovaquie, XCeed). Toyota : JT (Japon),
+         * VNK (France, Yaris / Yaris Cross), SB1 (Royaume-Uni), NMT (Turquie).
+         * Null si inconnu.
+         */
+        fun fromVin(vin: String?): Vehicle? {
+            val v = vin?.trim()?.uppercase() ?: return null
+            if (v.length != 17) return null
+            return when {
+                listOf("KNA", "KNC", "KND", "KNE", "U5Y", "U6Y").any { v.startsWith(it) } -> KIA_XCEED
+                listOf("JT", "VNK", "SB1", "NMT", "MR0").any { v.startsWith(it) } -> TOYOTA_YARIS_CROSS
+                else -> null
+            }
+        }
     }
 }

@@ -18,6 +18,10 @@ import fr.juno2.kiadiag.bt.ClassicBtTransport
 import fr.juno2.kiadiag.data.Alerts
 import fr.juno2.kiadiag.data.HistCode
 import fr.juno2.kiadiag.data.LiveBus
+import fr.juno2.kiadiag.data.ObdService
+import fr.juno2.kiadiag.obd.BatteryMonitor
+import fr.juno2.kiadiag.obd.Chrono
+import fr.juno2.kiadiag.obd.TripStats
 import fr.juno2.kiadiag.data.LiveValue
 import fr.juno2.kiadiag.data.HistEntry
 import fr.juno2.kiadiag.data.History
@@ -102,6 +106,31 @@ data class ExplorerState(
     val results: List<String> = emptyList(),
 )
 
+/** Résumé d'un trajet enregistré. */
+data class TripSummary(
+    val file: File,
+    val distanceKm: Double,
+    val durationS: Int,
+    val avgSpeed: Double,
+    val maxSpeed: Double,
+    val avgConsumption: Double?,
+    val fuelLitres: Double,
+    val maxRpm: Double,
+    val maxCoolant: Double?,
+    val harshAccel: Int,
+    val harshBrake: Int,
+    val ecoScore: Int,
+)
+
+data class ChronoUi(
+    val mode: Chrono.Mode,
+    val state: Chrono.State,
+    val message: String,
+    val seconds: Double,
+    val speed: Double?,
+    val best: Double?,
+)
+
 data class UiState(
     val vehicle: Vehicle = Vehicle.KIA_XCEED,
     val connection: ConnState = ConnState.Disconnected,
@@ -129,6 +158,12 @@ data class UiState(
     val history: List<HistEntry> = emptyList(),
     val firstSeen: Map<String, Long> = emptyMap(),
     val trips: List<File> = emptyList(),
+    val info: String? = null,
+    val lastCrank: BatteryMonitor.CrankEvent? = null,
+    val engineStopped: Boolean = false,
+    val tripSummary: TripSummary? = null,
+    val chrono: ChronoUi? = null,
+    val viewTrip: File? = null,
 )
 
 @SuppressLint("MissingPermission")
@@ -160,6 +195,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var userDisconnected = false
 
     private val history = mutableMapOf<String, ArrayDeque<Float>>()
+    private var battery = BatteryMonitor()
+    private var tripStats: TripStats? = null
+    private var chrono: Chrono? = null
     private var lastMilCount: Int? = null
 
     private val logLines = ArrayDeque<String>()
@@ -221,6 +259,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissAlert() = _state.update { it.copy(alert = null) }
+    fun dismissInfo() = _state.update { it.copy(info = null) }
+    fun dismissTripSummary() = _state.update { it.copy(tripSummary = null) }
+    fun openTripViewer(f: File) = _state.update { it.copy(viewTrip = f, tripSummary = null, tab = 3) }
+    fun closeTripViewer() = _state.update { it.copy(viewTrip = null) }
 
     // ---- Appareils Bluetooth ---------------------------------------------
 
@@ -336,6 +378,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 supported = e.supportedPids()
                 log("PIDs supportés : " + supported.sorted().joinToString(" ") { "%02X".format(it) })
                 val vin = runCatching { e.readVin() }.getOrNull()
+                Vehicle.fromVin(vin)?.let { detected ->
+                    if (detected != _state.value.vehicle) {
+                        selectVehicle(detected)
+                        e.brand = detected.brand
+                        log("VIN $vin : véhicule détecté ${detected.label}")
+                        _state.update { it.copy(info = "Véhicule reconnu par son VIN : ${detected.label}") }
+                    }
+                }
+                battery = BatteryMonitor()
                 transport = t
                 elm = e
                 currentDevice = device
@@ -349,6 +400,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(connection = ConnState.Connected(label, e.version, e.protocol, vin, supported.size))
                 }
+                if (hasBtPermission()) ObdService.start(getApplication(), "Connecté · ${_state.value.vehicle.label}")
                 startPolling()
             } catch (ex: Exception) {
                 log("Échec : ${ex.message}")
@@ -359,6 +411,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnect(message: String? = null) {
         userDisconnected = message == null
+        ObdService.stop(getApplication())
+        chrono = null
+        _state.update { it.copy(chrono = null) }
         pollJob?.cancel()
         connectJob?.cancel()
         stopRecording()
@@ -421,8 +476,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pollJob = viewModelScope.launch(Dispatchers.IO) {
             var cycle = 0
             var voltage: Double? = null
+            val thermal = !_state.value.vehicle.isHybrid
             try {
                 while (isActive) {
+                    // Chrono en cours : on ne lit que la vitesse, le plus vite possible.
+                    val c = chrono
+                    if (c != null && c.state in setOf(Chrono.State.WAITING, Chrono.State.ARMED, Chrono.State.RUNNING)) {
+                        val v = e.queryPid(Pids.SPEED)?.let { Pids.byPid.getValue(Pids.SPEED).decode(it) }
+                        if (v != null) {
+                            c.onSpeed(System.currentTimeMillis(), v)
+                            publishChrono(c, v)
+                        }
+                        continue
+                    }
+                    // Moteur arrêté contact mis : on lit la tension en rafale pour capter le démarreur.
+                    if (thermal && battery.wantsFastSampling(System.currentTimeMillis())) {
+                        repeat(6) {
+                            val v = e.readVoltage()
+                            battery.onSample(System.currentTimeMillis(), null, null, v)?.let(::onCrank)
+                            v?.let { voltage = it }
+                        }
+                        val rpm = e.queryPid(Pids.RPM)?.let { Pids.byPid.getValue(Pids.RPM).decode(it) }
+                        rpm?.let { values[Pids.RPM] = it }
+                        battery.onSample(System.currentTimeMillis(), rpm, null, null)?.let(::onCrank)
+                        voltage?.let { v -> _state.update { it.copy(batteryVoltage = "%.1f V".format(Locale.FRANCE, v)) } }
+                        _state.update { it.copy(engineStopped = battery.engineStopped, gauges = buildGauges(values, voltage).first) }
+                        cycle++
+                        continue
+                    }
                     val batch = if (cycle % 5 == 0) fast + slow else fast
                     for (def in batch) {
                         if (!isActive) break
@@ -433,13 +514,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         voltage?.let { v -> _state.update { it.copy(batteryVoltage = "%.1f V".format(Locale.FRANCE, v)) } }
                     }
                     if (cycle % 30 == 15) checkNewDtc(e)
+                    val now = System.currentTimeMillis()
+                    if (thermal) {
+                        battery.onSample(now, values[Pids.RPM], values[Pids.SPEED], if (cycle % 5 == 0) voltage else null)
+                            ?.let(::onCrank)
+                    }
+                    tripStats?.add(
+                        now, values[Pids.SPEED], values[Pids.RPM], values[Pids.LOAD],
+                        values[Pids.MAF]?.let { it * 3600 / (14.7 * 745) }, values[Pids.COOLANT],
+                    )
                     val (gauges, raw) = buildGauges(values, voltage)
                     checkAlerts(values, voltage)
                     if (recorder.isRecording) {
                         recorder.write(raw)
                         _state.update { it.copy(recordedRows = recorder.rows) }
                     }
-                    _state.update { it.copy(gauges = gauges) }
+                    _state.update { it.copy(gauges = gauges, engineStopped = battery.engineStopped) }
                     cycle++
                 }
             } catch (ex: Exception) {
@@ -556,6 +646,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleRecording() {
         if (recorder.isRecording) stopRecording() else {
             recorder.start(_state.value.vehicle.label)
+            tripStats = TripStats()
             log("Enregistrement démarré : ${recorder.file?.name}")
             _state.update { it.copy(recording = true, recordedRows = 0) }
         }
@@ -564,11 +655,85 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun stopRecording() {
         val f = recorder.stop() ?: return
         log("Enregistrement terminé : ${f.name} (${recorder.rows} lignes)")
-        _state.update { it.copy(recording = false, sharedFile = f) }
+        val st = tripStats
+        tripStats = null
+        val summary = st?.let {
+            TripSummary(
+                f, it.distanceKm, it.durationSeconds, it.avgSpeed, it.maxSpeed, it.avgConsumption, it.fuelLitres,
+                it.maxRpm, it.maxCoolant, it.harshAccel, it.harshBrake, it.ecoScore,
+            )
+        }
+        _state.update { it.copy(recording = false, tripSummary = summary) }
+        summary?.let { saveTripSummary(it) }
         refreshHistory()
     }
 
     fun consumeSharedFile() = _state.update { it.copy(sharedFile = null) }
+
+    private fun saveTripSummary(t: TripSummary) {
+        val fmt = { v: Double, d: Int -> "%.${d}f".format(Locale.FRANCE, v) }
+        val notes = listOfNotNull(
+            "${fmt(t.distanceKm, 1)} km en ${t.durationS / 60} min ${t.durationS % 60} s · moyenne ${fmt(t.avgSpeed, 0)} km/h · max ${fmt(t.maxSpeed, 0)} km/h",
+            t.avgConsumption?.let { "Consommation estimée : ${fmt(it, 1)} L/100 km (${fmt(t.fuelLitres, 2)} L)" },
+            "Régime max ${fmt(t.maxRpm, 0)} tr/min" + (t.maxCoolant?.let { " · liquide max ${fmt(it, 0)} °C" } ?: ""),
+            "Éco-conduite : ${t.ecoScore}/100 · ${t.harshAccel} accélération(s) et ${t.harshBrake} freinage(s) brusques",
+            "Fichier : ${t.file.name}",
+        )
+        historyStore.save(HistEntry(System.currentTimeMillis(), vehicleLabel(), currentVin(), "Trajet", null, emptyList(), notes))
+    }
+
+    // ---- Batterie : démarrage et Stop & Start ------------------------------
+
+    private fun onCrank(ev: BatteryMonitor.CrankEvent) {
+        val f = { v: Double? -> v?.let { "%.1f V".format(Locale.FRANCE, it) } ?: "?" }
+        val line = "${ev.kind.label} : creux ${f(ev.minV)} · repos ${f(ev.restingV)}" +
+            (ev.lowestRestV?.let { " (mini ${f(it)})" } ?: "") + " · charge ${f(ev.chargeV)}" +
+            (if (ev.kind == BatteryMonitor.Kind.STOP_START) " · arrêt ${ev.stopSeconds} s" else "") +
+            " → batterie ${ev.health.label.lowercase()}"
+        log("Batterie – $line")
+        _state.update { it.copy(lastCrank = ev) }
+        historyStore.save(HistEntry(ev.time, vehicleLabel(), currentVin(), "Test batterie", null, emptyList(), listOf(line)))
+        refreshHistory()
+        if (ev.health == BatteryMonitor.Health.WEAK) {
+            raise("battery_crank", "Batterie fatiguée", "${ev.kind.label} : tension tombée à ${f(ev.minV)}. Faire tester la batterie.")
+        }
+    }
+
+    // ---- Chrono ---------------------------------------------------------------
+
+    private var bestTimes = mutableMapOf<Chrono.Mode, Double>()
+
+    fun startChrono(mode: Chrono.Mode) {
+        if (elm == null) return
+        val c = Chrono(mode)
+        chrono = c
+        val best = prefs.getFloat("best_${mode.name}", -1f).takeIf { it > 0 }?.toDouble()
+        best?.let { bestTimes[mode] = it }
+        _state.update { it.copy(chrono = ChronoUi(mode, c.state, c.message, 0.0, null, best)) }
+    }
+
+    fun closeChrono() {
+        chrono = null
+        _state.update { it.copy(chrono = null) }
+    }
+
+    private fun publishChrono(c: Chrono, speed: Double) {
+        var best = bestTimes[c.mode]
+        if (c.state == Chrono.State.DONE) {
+            val r = c.resultSeconds
+            if (r != null && (best == null || r < best)) {
+                best = r
+                bestTimes[c.mode] = r
+                prefs.edit().putFloat("best_${c.mode.name}", r.toFloat()).apply()
+            }
+            r?.let { log("Chrono ${c.mode.label} : ${"%.2f".format(Locale.FRANCE, it)} s") }
+            chrono = null // fin : la lecture normale reprend
+        }
+        _state.update {
+            it.copy(chrono = ChronoUi(c.mode, c.state, c.message, c.elapsed(System.currentTimeMillis()), speed, best))
+        }
+    }
+
 
     // ---- Codes défaut moteur ----------------------------------------------
 
