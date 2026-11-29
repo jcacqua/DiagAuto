@@ -6,15 +6,16 @@ package fr.juno2.kiadiag.obd
  * avec repli automatique sur la détection.
  */
 enum class Vehicle(
+    val brand: String,
     val label: String,
     val detail: String,
     val hasTurbo: Boolean,
     val isHybrid: Boolean,
     val protocol: String,
 ) {
-    KIA_XCEED("Kia XCeed", "2024 · 1.5 T-GDi 160 ch · DCT7", hasTurbo = true, isHybrid = false, protocol = "6"),
-    TOYOTA_YARIS_CROSS("Toyota Yaris Cross", "Hybride essence", hasTurbo = false, isHybrid = true, protocol = "6"),
-    GENERIC("Autre véhicule", "OBD-II générique", hasTurbo = false, isHybrid = false, protocol = "0");
+    KIA_XCEED("Kia", "Kia XCeed", "2024 · 1.5 T-GDi 160 ch · DCT7", hasTurbo = true, isHybrid = false, protocol = "6"),
+    TOYOTA_YARIS_CROSS("Toyota", "Toyota Yaris Cross", "Hybride essence", hasTurbo = false, isHybrid = true, protocol = "6"),
+    GENERIC("", "Autre véhicule", "OBD-II générique", hasTurbo = false, isHybrid = false, protocol = "0");
 
     companion object {
         fun fromName(name: String?): Vehicle = entries.firstOrNull { it.name == name } ?: KIA_XCEED

@@ -23,6 +23,36 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
     private val pending =
         if (vehicle.isHybrid) mutableListOf(0x0A to 0x80) // P0A80 : batterie hybride
         else mutableListOf(0x01 to 0x71)                   // P0171 : mélange pauvre
+    /** Calculateurs simulés : adresse -> (UDS ?, codes [octet1, octet2, type, statut]). */
+    private class SimEcu(val uds: Boolean, val codes: MutableList<IntArray>)
+
+    private val ecus: Map<Int, SimEcu> = when (vehicle) {
+        Vehicle.KIA_XCEED -> mapOf(
+            0x7E0 to SimEcu(true, mutableListOf()),
+            0x7E1 to SimEcu(true, mutableListOf(intArrayOf(0x07, 0x15, 0x00, 0x08))),      // P0715-00
+            0x7D1 to SimEcu(true, mutableListOf(intArrayOf(0x52, 0x35, 0x13, 0x0B))),      // C1235-13
+            0x7D2 to SimEcu(true, mutableListOf()),
+            0x7D4 to SimEcu(true, mutableListOf()),
+            0x7C6 to SimEcu(true, mutableListOf(intArrayOf(0xC1, 0x21, 0x87, 0x08))),      // U0121-87
+            0x770 to SimEcu(false, mutableListOf(intArrayOf(0x96, 0x02, 0x00, 0x08))),     // B1602 (KWP)
+            0x7A0 to SimEcu(true, mutableListOf()),
+        )
+        Vehicle.TOYOTA_YARIS_CROSS -> mapOf(
+            0x7E0 to SimEcu(true, mutableListOf()),
+            0x7E2 to SimEcu(true, mutableListOf(intArrayOf(0x0A, 0x80, 0x00, 0x0C))),      // P0A80-00
+            0x7E3 to SimEcu(true, mutableListOf()),
+            0x7B0 to SimEcu(true, mutableListOf(intArrayOf(0x52, 0x41, 0x16, 0x08))),      // C1241-16
+            0x780 to SimEcu(true, mutableListOf()),
+            0x7A1 to SimEcu(true, mutableListOf()),
+            0x7C0 to SimEcu(true, mutableListOf()),
+        )
+        Vehicle.GENERIC -> mapOf(
+            0x7E0 to SimEcu(true, mutableListOf()),
+            0x7E1 to SimEcu(true, mutableListOf()),
+        )
+    }
+    private var header = 0x7DF
+
     private val vin = when (vehicle) {
         Vehicle.KIA_XCEED -> "SIMULATEUR0XCEED1"
         Vehicle.TOYOTA_YARIS_CROSS -> "SIMULATEUR0YARIS1"
@@ -127,6 +157,7 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
     private fun respond(cmd: String): String {
         if (cmd.startsWith("AT")) {
             return when {
+                cmd.startsWith("ATSH") -> { header = cmd.substring(4).toIntOrNull(16) ?: 0x7DF; "OK" }
                 cmd == "ATZ" || cmd == "ATI" -> "ELM327 v1.5"
                 cmd == "ATRV" -> "%.1fV".format(java.util.Locale.US, 14.0 + 0.2 * sin(t()))
                 cmd == "ATDP" -> "ISO 15765-4 (CAN 11/500)"
@@ -134,6 +165,35 @@ class SimulatedTransport(private val vehicle: Vehicle = Vehicle.KIA_XCEED) : Obd
                 else -> "OK"
             }
         }
+        if (header != 0x7DF) {
+            val ecu = ecus[header] ?: return "NO DATA"
+            return when {
+                cmd == "1902FF" ->
+                    if (!ecu.uds) "7F1911"
+                    else {
+                        val codes = ecu.codes.toMutableList()
+                        // Le calculateur moteur remonte aussi le défaut OBD mémorisé.
+                        if (header == 0x7E0) stored.forEach { codes += intArrayOf(it.first, it.second, 0x00, 0x09) }
+                        val bytes = intArrayOf(0x59, 0x02, 0xFF) + codes.flatMap { it.toList() }.toIntArray()
+                        if (bytes.size <= 7) hex(*bytes) else multiFrame(bytes)
+                    }
+                cmd == "1802FF00" ->
+                    if (ecu.uds) "7F1811"
+                    else hex(0x58, ecu.codes.size, *ecu.codes.flatMap { listOf(it[0], it[1], it[3]) }.toIntArray())
+                cmd == "14FFFFFF" || cmd == "14FF00" -> {
+                    ecu.codes.clear()
+                    if (header == 0x7E0) { stored.clear(); pending.clear() }
+                    "54"
+                }
+                // Le calculateur moteur répond aussi aux requêtes OBD en adressage direct.
+                header == 0x7E0 -> respondObd(cmd)
+                else -> "7F" + cmd.take(2) + "11"
+            }
+        }
+        return respondObd(cmd)
+    }
+
+    private fun respondObd(cmd: String): String {
         return when {
             cmd == "03" -> dtcResponse(0x03, stored)
             cmd == "07" -> dtcResponse(0x07, pending)

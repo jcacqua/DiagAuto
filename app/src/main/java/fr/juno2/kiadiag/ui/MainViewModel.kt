@@ -14,12 +14,15 @@ import fr.juno2.kiadiag.bt.ClassicBtTransport
 import fr.juno2.kiadiag.obd.Dtc
 import fr.juno2.kiadiag.obd.DtcKind
 import fr.juno2.kiadiag.obd.Elm327
+import fr.juno2.kiadiag.obd.EcuResult
+import fr.juno2.kiadiag.obd.Ecus
 import fr.juno2.kiadiag.obd.ObdTransport
 import fr.juno2.kiadiag.obd.Pids
 import fr.juno2.kiadiag.obd.SimulatedTransport
 import fr.juno2.kiadiag.obd.Vehicle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -68,6 +71,10 @@ data class UiState(
     val dtcReport: DtcReport? = null,
     val dtcMessage: String? = null,
     val log: List<String> = emptyList(),
+    val ecuScanning: Boolean = false,
+    val ecuProgress: String? = null,
+    val ecuResults: List<EcuResult> = emptyList(),
+    val ecuMessage: String? = null,
 )
 
 @SuppressLint("MissingPermission")
@@ -173,7 +180,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.connection is ConnState.Connecting) return
         val vehicle = _state.value.vehicle
         val label = device?.name ?: "Simulateur"
-        _state.update { it.copy(connection = ConnState.Connecting(label), dtcReport = null, gauges = emptyList()) }
+        _state.update {
+            it.copy(connection = ConnState.Connecting(label), dtcReport = null, gauges = emptyList(), ecuResults = emptyList(), ecuMessage = null)
+        }
         connectJob = viewModelScope.launch(Dispatchers.IO) {
             var t: ObdTransport? = null
             try {
@@ -187,6 +196,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 t.open()
                 log("Lien établi, initialisation de l'ELM327…")
                 val e = Elm327(t, ::log)
+                e.brand = vehicle.brand
                 e.initialize(vehicle.protocol)
                 supported = e.supportedPids()
                 log("PIDs supportés : " + supported.sorted().joinToString(" ") { "%02X".format(it) })
@@ -225,7 +235,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectTab(tab: Int) {
         _state.update { it.copy(tab = tab) }
-        if (tab == 0 && elm != null) startPolling() else pollJob?.cancel()
+        if (tab == 0 && elm != null && ecuJob?.isActive != true) startPolling() else pollJob?.cancel()
     }
 
     // ---- Tableau de bord --------------------------------------------------
@@ -334,6 +344,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             delay(1000)
             readCodes()
+        }
+    }
+
+    // ---- Calculateurs constructeur ---------------------------------------
+
+    private var ecuJob: Job? = null
+
+    fun scanEcus() {
+        val e = elm ?: return
+        if (ecuJob?.isActive == true) return
+        val list = Ecus.forVehicle(_state.value.vehicle)
+        _state.update { it.copy(ecuScanning = true, ecuResults = emptyList(), ecuMessage = null) }
+        ecuJob = viewModelScope.launch(Dispatchers.IO) {
+            pollJob?.cancelAndJoin()
+            val results = mutableListOf<EcuResult>()
+            try {
+                list.forEachIndexed { i, ecu ->
+                    _state.update { it.copy(ecuProgress = "${ecu.name} (${i + 1}/${list.size})…") }
+                    val r = runCatching { e.scanEcu(ecu) }.getOrElse { EcuResult(ecu, false, note = it.message) }
+                    results += r
+                    _state.update { it.copy(ecuResults = results.toList()) }
+                }
+            } finally {
+                runCatching { e.resetToBroadcast() }
+                val present = results.count { it.present }
+                val codes = results.sumOf { it.dtcs.size }
+                _state.update {
+                    it.copy(
+                        ecuScanning = false, ecuProgress = null,
+                        ecuMessage = "$present calculateur(s) trouvé(s), $codes code(s) défaut.",
+                    )
+                }
+                if (_state.value.tab == 0) startPolling()
+            }
+        }
+    }
+
+    fun clearEcu(result: EcuResult) {
+        val e = elm ?: return
+        val protocol = result.protocol ?: return
+        _state.update { it.copy(ecuScanning = true, ecuProgress = "Effacement ${result.ecu.name}…") }
+        viewModelScope.launch(Dispatchers.IO) {
+            pollJob?.cancelAndJoin()
+            val error = runCatching { e.clearEcu(result.ecu, protocol) }.getOrElse { it.message }
+            delay(800)
+            val fresh = runCatching { e.scanEcu(result.ecu) }.getOrNull()
+            runCatching { e.resetToBroadcast() }
+            _state.update { s ->
+                s.copy(
+                    ecuScanning = false, ecuProgress = null,
+                    ecuResults = if (fresh == null) s.ecuResults
+                    else s.ecuResults.map { if (it.ecu == result.ecu) fresh else it },
+                    ecuMessage = error?.let { "${result.ecu.name} : $it" } ?: "${result.ecu.name} : codes effacés.",
+                )
+            }
         }
     }
 

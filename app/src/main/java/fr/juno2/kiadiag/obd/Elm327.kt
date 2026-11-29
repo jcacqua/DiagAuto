@@ -25,6 +25,9 @@ class Elm327(
         private set
 
     private val lock = Any()
+
+    /** Marque du véhicule, pour les pistes de recherche des codes non répertoriés. */
+    var brand: String = ""
     private var useResponseCount = true
 
     /** Envoie une commande et renvoie la réponse nettoyée (lignes séparées par \n). */
@@ -116,12 +119,70 @@ class Elm327(
 
     fun readDtcs(kind: DtcKind): List<Dtc> {
         val r = execute("%02X".format(kind.mode), 6000)
-        return ObdParser.parseDtcs(r, kind.mode).map { Dtc(it, kind, DtcDescriptions.describe(it)) }
+        return ObdParser.parseDtcs(r, kind.mode).map { Dtc(it, kind, DtcDescriptions.describe(it, brand)) }
     }
 
     /** Efface les codes défaut (mode 04). Renvoie true si la voiture a confirmé. */
     fun clearDtcs(): Boolean {
         val r = execute("04", 8000)
         return ObdParser.payloads(r).any { it.isNotEmpty() && it[0] == 0x44 }
+    }
+
+    // ---- Calculateurs constructeur -----------------------------------------
+
+    private fun selectEcu(ecu: EcuDef) {
+        execute("ATSH" + ecu.address)
+        execute("ATCRA%03X".format(ecu.responseId))
+        execute("ATSTFF") // délai de réponse ~1 s : certains calculateurs sont lents
+    }
+
+    /** Revient aux requêtes OBD standard (diffusion 7DF, tous les calculateurs). */
+    fun resetToBroadcast() = synchronized(lock) {
+        runCatching { execute("ATSH7DF") }
+        runCatching { execute("ATCRA") }
+        runCatching { execute("ATST32") }
+    }
+
+    private fun requestWithPending(cmd: String): String {
+        var r = execute(cmd, 4000)
+        // 7F xx 78 = « réponse en préparation » : on redemande après une pause.
+        repeat(2) {
+            if (ObdParser.negativeResponse(r)?.second != 0x78) return r
+            Thread.sleep(1000)
+            r = execute(cmd, 5000)
+        }
+        return r
+    }
+
+    /** Interroge un calculateur (UDS 19 02, sinon KWP 18 02). Appeler resetToBroadcast() à la fin du scan. */
+    fun scanEcu(ecu: EcuDef): EcuResult = synchronized(lock) {
+        selectEcu(ecu)
+        val r = requestWithPending("1902FF")
+        if (ObdParser.payloads(r).isEmpty()) return EcuResult(ecu, present = false)
+
+        ObdParser.parseUdsDtcs(r)?.let { list ->
+            return EcuResult(ecu, true, EcuProtocol.UDS, list.map { Ecus.toEcuDtc(it, brand) })
+        }
+        val nrc = ObdParser.negativeResponse(r)?.second
+
+        val k = requestWithPending("1802FF00")
+        ObdParser.parseKwpDtcs(k)?.let { list ->
+            return EcuResult(ecu, true, EcuProtocol.KWP, list.map { Ecus.toEcuDtc(it, brand) })
+        }
+        val why = nrc?.let { ObdParser.nrcLabel(it) } ?: "réponse inattendue"
+        EcuResult(ecu, true, null, emptyList(), "Répond, mais refuse la lecture des codes ($why)")
+    }
+
+    /** Efface les codes d'un calculateur. Renvoie un message d'erreur, ou null si c'est réussi. */
+    fun clearEcu(ecu: EcuDef, protocol: EcuProtocol): String? = synchronized(lock) {
+        try {
+            selectEcu(ecu)
+            val r = requestWithPending(if (protocol == EcuProtocol.UDS) "14FFFFFF" else "14FF00")
+            if (ObdParser.payloads(r).any { it.isNotEmpty() && it[0] == 0x54 }) null
+            else ObdParser.negativeResponse(r)?.let { "Refusé : " + ObdParser.nrcLabel(it.second) }
+                ?: "Pas de confirmation du calculateur"
+        } finally {
+            resetToBroadcast()
+        }
     }
 }

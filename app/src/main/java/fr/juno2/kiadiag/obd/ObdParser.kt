@@ -148,4 +148,51 @@ object ObdParser {
     /** Tension renvoyée par ATRV, ex. "12.4V" -> 12.4 */
     fun parseVoltage(response: String): Double? =
         Regex("(\\d+(?:\\.\\d+)?)\\s*V", RegexOption.IGNORE_CASE).find(response)?.groupValues?.get(1)?.toDoubleOrNull()
+
+    // ---- Diagnostic constructeur (UDS / KWP2000) ---------------------------
+
+    data class RawEcuDtc(val code: String, val ftb: Int?, val status: Int)
+
+    /** Réponse négative 7F <service> <code NRC>, ou null. */
+    fun negativeResponse(response: String): Pair<Int, Int>? =
+        payloads(response).firstOrNull { it.size >= 3 && it[0] == 0x7F }?.let { it[1] to it[2] }
+
+    /** Réponse UDS 59 02 <masque> puis enregistrements de 4 octets (DTC sur 3 octets + statut). */
+    fun parseUdsDtcs(response: String): List<RawEcuDtc>? {
+        val p = payloads(response).firstOrNull { it.size >= 3 && it[0] == 0x59 && it[1] == 0x02 } ?: return null
+        val out = mutableListOf<RawEcuDtc>()
+        var i = 3
+        while (i + 3 < p.size) {
+            val a = p[i]; val b = p[i + 1]; val c = p[i + 2]; val st = p[i + 3]
+            if (a != 0 || b != 0 || c != 0) out += RawEcuDtc(decodeDtc(a, b), c, st)
+            i += 4
+        }
+        return out
+    }
+
+    /** Réponse KWP2000 58 <nombre> puis enregistrements de 3 octets (DTC sur 2 octets + statut). */
+    fun parseKwpDtcs(response: String): List<RawEcuDtc>? {
+        val p = payloads(response).firstOrNull { it.size >= 2 && it[0] == 0x58 } ?: return null
+        val out = mutableListOf<RawEcuDtc>()
+        var i = 2
+        while (i + 2 < p.size) {
+            val a = p[i]; val b = p[i + 1]; val st = p[i + 2]
+            if (a != 0 || b != 0) out += RawEcuDtc(decodeDtc(a, b), null, st)
+            i += 3
+        }
+        return out
+    }
+
+    /** Libellé français d'un code de réponse négative UDS. */
+    fun nrcLabel(nrc: Int): String = when (nrc) {
+        0x10 -> "refus général"
+        0x11 -> "service non supporté"
+        0x12 -> "fonction non supportée"
+        0x13 -> "longueur de message incorrecte"
+        0x22 -> "conditions non remplies"
+        0x31 -> "valeur hors plage"
+        0x33 -> "accès sécurisé requis"
+        0x7E, 0x7F -> "non disponible dans cette session"
+        else -> "code %02X".format(nrc)
+    }
 }

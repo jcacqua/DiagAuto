@@ -135,9 +135,9 @@ object DtcDescriptions {
         "U0155" to "Perte de communication avec le combiné d'instruments",
     )
 
-    fun describe(code: String): String = map[code] ?: genericFor(code)
+    fun describe(code: String, brand: String = ""): String = map[code] ?: genericFor(code, brand)
 
-    private fun genericFor(code: String): String {
+    private fun genericFor(code: String, brand: String): String {
         val system = when (code.firstOrNull()) {
             'P' -> "Groupe motopropulseur"
             'C' -> "Châssis"
@@ -146,6 +146,6 @@ object DtcDescriptions {
             else -> "Système inconnu"
         }
         val kind = if (code.getOrNull(1) == '0') "code générique" else "code spécifique constructeur"
-        return "$system – $kind non répertorié (à rechercher : « Kia $code »)"
+        return "$system – $kind non répertorié (à rechercher : « ${"$brand $code".trim()} »)"
     }
 }

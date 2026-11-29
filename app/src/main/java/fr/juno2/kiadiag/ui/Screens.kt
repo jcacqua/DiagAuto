@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -71,6 +72,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import fr.juno2.kiadiag.obd.Dtc
 import fr.juno2.kiadiag.obd.DtcKind
+import fr.juno2.kiadiag.obd.EcuDtc
+import fr.juno2.kiadiag.obd.EcuResult
 import fr.juno2.kiadiag.obd.Vehicle
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -113,14 +116,18 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
                 NavigationBar {
                     NavigationBarItem(
                         selected = state.tab == 0, onClick = { vm.selectTab(0) },
-                        icon = { Icon(Icons.Default.Home, null) }, label = { Text("Tableau de bord") },
+                        icon = { Icon(Icons.Default.Home, null) }, label = { Text("Direct") },
                     )
                     NavigationBarItem(
                         selected = state.tab == 1, onClick = { vm.selectTab(1) },
-                        icon = { Icon(Icons.Default.Warning, null) }, label = { Text("Codes défaut") },
+                        icon = { Icon(Icons.Default.Warning, null) }, label = { Text("Codes") },
                     )
                     NavigationBarItem(
                         selected = state.tab == 2, onClick = { vm.selectTab(2) },
+                        icon = { Icon(Icons.Default.Build, null) }, label = { Text("Calculateurs") },
+                    )
+                    NavigationBarItem(
+                        selected = state.tab == 3, onClick = { vm.selectTab(3) },
                         icon = { Icon(Icons.AutoMirrored.Filled.List, null) }, label = { Text("Journal") },
                     )
                 }
@@ -134,6 +141,7 @@ fun App(vm: MainViewModel, onScanRequested: () -> Unit) {
                 when (state.tab) {
                     0 -> DashboardScreen(state, connected)
                     1 -> DtcScreen(state, vm)
+                    2 -> EcuScreen(state, vm)
                     else -> LogScreen(state.log, vm::clearLog)
                 }
             }
@@ -378,8 +386,8 @@ private fun DtcScreen(state: UiState, vm: MainViewModel) {
             items(report.codes, key = { it.kind.name + it.code }) { DtcCard(it) }
             item {
                 Text(
-                    "Seuls les codes OBD du calculateur moteur sont lus pour l'instant. " +
-                        "Les autres calculateurs (boîte, ABS, airbag, système hybride) viendront dans une prochaine version.",
+                    "Ici : codes OBD standard du calculateur moteur. " +
+                        "Pour la boîte, l'ABS, les airbags, etc. : onglet Calculateurs.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -427,6 +435,130 @@ private fun DtcCard(d: Dtc) {
                 )
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calculateurs constructeur
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun EcuScreen(state: UiState, vm: MainViewModel) {
+    var toClear by remember { mutableStateOf<EcuResult?>(null) }
+    val present = state.ecuResults.filter { it.present }
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Column {
+                Button(onClick = vm::scanEcus, enabled = !state.ecuScanning) {
+                    Icon(Icons.Default.Search, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (state.ecuResults.isEmpty()) "Scanner tous les calculateurs" else "Relancer le scan")
+                }
+                if (state.ecuScanning) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+                    state.ecuProgress?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp)) }
+                }
+            }
+        }
+        if (state.ecuResults.isEmpty() && !state.ecuScanning) {
+            item {
+                Text(
+                    "Contact mis, moteur arrêté de préférence. Le scan interroge un par un les calculateurs " +
+                        "connus pour ${state.vehicle.label} (boîte, ABS, airbags, direction, combiné…) : " +
+                        "compter 20 à 40 secondes.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        state.ecuMessage?.let { msg -> item { Text(msg, color = MaterialTheme.colorScheme.primary) } }
+        items(present, key = { it.ecu.address }) { r -> EcuCard(r, enabled = !state.ecuScanning, onClear = { toClear = r }) }
+        val absent = state.ecuResults.filter { !it.present }
+        if (absent.isNotEmpty() && !state.ecuScanning) {
+            item {
+                Text(
+                    "Sans réponse : " + absent.joinToString { "${it.ecu.name} (${it.ecu.address})" } +
+                        ". Normal si la voiture n'a pas cet équipement ou utilise une autre adresse.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+
+    toClear?.let { r ->
+        val isAirbag = r.ecu.name.contains("Airbag", ignoreCase = true)
+        AlertDialog(
+            onDismissRequest = { toClear = null },
+            title = { Text("Effacer : ${r.ecu.name} ?") },
+            text = {
+                Text(
+                    "Moteur arrêté, contact mis.\n\n" +
+                        "Effacer ne répare rien : si le défaut est toujours là, le code reviendra." +
+                        if (isAirbag) "\n\nAirbags : un défaut actif ici peut empêcher un airbag de se déclencher. " +
+                            "Fais vérifier le système plutôt que d'effacer sans comprendre." else ""
+                )
+            },
+            confirmButton = { TextButton(onClick = { toClear = null; vm.clearEcu(r) }) { Text("Effacer") } },
+            dismissButton = { TextButton(onClick = { toClear = null }) { Text("Annuler") } },
+        )
+    }
+}
+
+@Composable
+private fun EcuCard(r: EcuResult, enabled: Boolean, onClear: () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(r.ecu.name, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Adresse ${r.ecu.address}" + (r.protocol?.let { " · $it" } ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (r.dtcs.isEmpty() && r.note == null) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = "Aucun code", tint = MaterialTheme.colorScheme.primary)
+                } else if (r.dtcs.isNotEmpty()) {
+                    Text("${r.dtcs.size} code(s)", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            r.note?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            r.dtcs.forEach { d ->
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                EcuDtcRow(d)
+            }
+            if (r.dtcs.isNotEmpty() && r.protocol != null) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onClear, enabled = enabled) {
+                    Icon(Icons.Default.Delete, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Effacer les codes")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EcuDtcRow(d: EcuDtc) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(d.code, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                d.statusLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (d.active) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Text(d.description, style = MaterialTheme.typography.bodySmall)
     }
 }
 
